@@ -249,7 +249,13 @@ def test_write_switch_request_accepts_only_numeric_telemetry_summary(tmp_path):
         )
 
 
-def test_supervisor_without_request_returns_child_status(tmp_path):
+def test_supervisor_without_request_returns_child_status(tmp_path, monkeypatch):
+    codex_home = tmp_path / "codex"
+    codex_home.mkdir()
+    (codex_home / "config.toml").write_text(
+        '[mcp_servers.session-handoff]\ncommand = "python3"\n', encoding="utf-8"
+    )
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
     calls = []
 
     class Process:
@@ -1222,7 +1228,13 @@ def test_supervisor_uses_a_token_file_instead_of_exporting_the_token(tmp_path):
     assert token_modes[0][1] == 0o600
 
 
-def test_codex_receives_control_path_as_mcp_config_override(tmp_path):
+def test_codex_receives_control_path_as_mcp_config_override(tmp_path, monkeypatch):
+    codex_home = tmp_path / "codex"
+    codex_home.mkdir()
+    (codex_home / "config.toml").write_text(
+        '[mcp_servers.session-handoff]\ncommand = "python3"\n', encoding="utf-8"
+    )
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
     seen = []
 
     class Process:

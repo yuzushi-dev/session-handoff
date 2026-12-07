@@ -13,6 +13,7 @@ from server.codex_plugin import (
     has_user_mcp_entry,
     plugin_active,
     read_config,
+    text_has_user_mcp_transport,
     user_mcp_entry,
     user_mcp_state,
 )
@@ -288,3 +289,123 @@ def test_user_mcp_state_resolves_a_symlinked_home(tmp_path):
     link.symlink_to(real)
     write_config(real, f'[mcp_servers.session-handoff]\ncommand = "python3"\nargs = ["{real}/.local/share/session-handoff/plugin/server/handoff_mcp.py"]\n')
     assert user_mcp_state(link, link / ".local/share/session-handoff/plugin/server/handoff_mcp.py") == "ours"
+
+
+def test_active_plugin_server_follows_codex_marketplace_version_and_symlink_rules(tmp_path):
+    # (a) First enabled marketplace by name wins regardless of version.
+    h1 = tmp_path / "mp1"
+    write_config(
+        h1,
+        '[plugins."session-handoff@shtest"]\nenabled = true\n'
+        '[plugins."session-handoff@other"]\nenabled = true\n',
+    )
+    cache_plugin(h1, marketplace="shtest", version="0.7.8")
+    other = cache_plugin(h1, marketplace="other", version="0.5.0")
+    assert active_plugin_server(h1) == other / "server/handoff_mcp.py"
+
+    h2 = tmp_path / "mp2"
+    write_config(
+        h2,
+        '[plugins."session-handoff@zzz"]\nenabled = true\n'
+        '[plugins."session-handoff@shtest"]\nenabled = true\n',
+    )
+    shtest = cache_plugin(h2, marketplace="shtest", version="0.7.8")
+    cache_plugin(h2, marketplace="zzz", version="0.9.0")
+    assert active_plugin_server(h2) == shtest / "server/handoff_mcp.py"
+
+    # Uncached earlier marketplace falls through to the next enabled cached marketplace.
+    h3 = tmp_path / "mp3"
+    write_config(
+        h3,
+        '[plugins."session-handoff@aaa"]\nenabled = true\n'
+        '[plugins."session-handoff@zzz"]\nenabled = true\n',
+    )
+    zzz = cache_plugin(h3, marketplace="zzz", version="0.7.8")
+    assert active_plugin_server(h3) == zzz / "server/handoff_mcp.py"
+
+    # (b) Inside a marketplace: `local` beats everything; otherwise strict SemVer when both
+    # parse as SemVer, else lexicographical string order (matching Codex 0.173).
+    h4 = tmp_path / "local"
+    write_config(h4, '[plugins."session-handoff@mp"]\nenabled = true\n')
+    cache_plugin(h4, marketplace="mp", version="0.7.8")
+    cache_plugin(h4, marketplace="mp", version="zzz")
+    local_root = cache_plugin(h4, marketplace="mp", version="local")
+    assert active_plugin_server(h4) == local_root / "server/handoff_mcp.py"
+
+    h5 = tmp_path / "nonsemver"
+    write_config(h5, '[plugins."session-handoff@mp"]\nenabled = true\n')
+    cache_plugin(h5, marketplace="mp", version="0.7.8")
+    abc = cache_plugin(h5, marketplace="mp", version="abc1234")
+    assert active_plugin_server(h5) == abc / "server/handoff_mcp.py"
+    zzz_v = cache_plugin(h5, marketplace="mp", version="zzz")
+    assert active_plugin_server(h5) == zzz_v / "server/handoff_mcp.py"
+
+    h6 = tmp_path / "semver_mixed"
+    write_config(h6, '[plugins."session-handoff@mp"]\nenabled = true\n')
+    cache_plugin(h6, marketplace="mp", version="2.0.0")
+    v10 = cache_plugin(h6, marketplace="mp", version="10.0.0")
+    cache_plugin(h6, marketplace="mp", version="1.0.0-alpha.2")
+    cache_plugin(h6, marketplace="mp", version="1.0.0-alpha.10")
+    assert active_plugin_server(h6) == v10 / "server/handoff_mcp.py"
+
+    # (c) Symlinks (version dir or escaping server file) are ignored.
+    h7 = tmp_path / "symlink"
+    write_config(h7, '[plugins."session-handoff@mp"]\nenabled = true\n')
+    outside = tmp_path / "outside-plugin"
+    (outside / "server").mkdir(parents=True)
+    (outside / "server/handoff_mcp.py").write_text("", encoding="utf-8")
+    v78 = cache_plugin(h7, marketplace="mp", version="0.7.8")
+    base = h7 / ".codex/plugins/cache/mp/session-handoff"
+    (base / "9.9.9").symlink_to(outside)
+    (base / "local").symlink_to(outside)
+    escaping = base / "9.9.8/server"
+    escaping.mkdir(parents=True)
+    (escaping / "handoff_mcp.py").symlink_to(outside / "server/handoff_mcp.py")
+    assert active_plugin_server(h7) == v78 / "server/handoff_mcp.py"
+
+    # Only an escaping symlink present -> plugin is NOT active.
+    h8 = tmp_path / "symlink_only"
+    write_config(h8, '[plugins."session-handoff@mp"]\nenabled = true\n')
+    base8 = h8 / ".codex/plugins/cache/mp/session-handoff"
+    base8.mkdir(parents=True)
+    (base8 / "9.9.9").symlink_to(outside)
+    assert active_plugin_server(h8) is None
+    assert plugin_active(h8) is False
+
+
+def test_text_has_user_mcp_transport_handles_toml_1_1_and_ignores_false_positives():
+    # TOML 1.1 multiline inline table with trailing comma, no session-handoff entry.
+    toml11_no_entry = (
+        '[plugins."session-handoff@yuzushi"]\nenabled = true\n'
+        '[mcp_servers.other]\ncommand = "x"\nenv = {\n  A = "1",\n}\n'
+    )
+    assert text_has_user_mcp_transport(toml11_no_entry) is False
+
+    # TOML 1.1 \e escape, no session-handoff entry.
+    assert text_has_user_mcp_transport('banner = "\\e[32mok\\e[0m"\n') is False
+
+    # TOML 1.1 with user command / url entries.
+    assert text_has_user_mcp_transport(
+        toml11_no_entry + '[mcp_servers.session-handoff]\ncommand = "python3"\n'
+    ) is True
+    assert text_has_user_mcp_transport(
+        toml11_no_entry + '[mcp_servers."session-handoff"]\nurl = "https://x/mcp"\n'
+    ) is True
+    assert text_has_user_mcp_transport(
+        '[mcp_servers]\nsession-handoff = {\n  command = "python3",\n}\n'
+    ) is True
+    assert text_has_user_mcp_transport('mcp_servers.session-handoff.url = "https://x"\n') is True
+
+    # Comments, subtables, nested inline tables, and multiline strings must NOT false-positive.
+    assert text_has_user_mcp_transport('# [mcp_servers.session-handoff]\n# command = "python3"\n') is False
+    assert text_has_user_mcp_transport('[mcp_servers.session-handoff.env]\ncommand = "python3"\n') is False
+    assert text_has_user_mcp_transport('[mcp_servers.session-handoff]\nenv = { command = "python3", url = "x" }\n') is False
+    assert text_has_user_mcp_transport('desc = """\n[mcp_servers.session-handoff]\ncommand = "python3"\n"""\n') is False
+    assert text_has_user_mcp_transport('[mcp_servers.session-handoff]\nenabled = true\n[mcp_servers.other]\ncommand = "x"\n') is False
+
+
+def test_conftest_isolates_xdg_environment_variables(tmp_path_factory):
+    import os
+    base = str(tmp_path_factory.getbasetemp())
+    for var in ("HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CONFIG_HOME"):
+        assert os.environ.get(var, "").startswith(base), var

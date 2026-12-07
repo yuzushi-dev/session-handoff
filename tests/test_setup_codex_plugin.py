@@ -14,6 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import server.codex_plugin as codex_plugin
 import server.command_matrix as command_matrix
 import server.setup as _setup_impl
 from server import onboarding
@@ -394,6 +395,155 @@ def test_rollback_restores_exact_config_toml_when_remove_modified_disk(tmp_path,
         _install(home, launcher, disk_mutating_runner)
 
     assert (home / ".codex/config.toml").read_text(encoding="utf-8") == original_toml
+    assert len(calls) == 1 and calls[0][1:3] == ["mcp", "remove"]
+
+
+@pytest.mark.parametrize("with_plugin", [True, False])
+def test_rollback_rewrites_symlinked_config_toml_target_in_place_without_replacing_link(
+    tmp_path, monkeypatch, with_plugin
+):
+    home, launcher = _codex_home(tmp_path)
+    _install(home, launcher, Runner())
+    checkout = tmp_path / "Documenti/session-handoff"
+    (checkout / "server").mkdir(parents=True)
+    (checkout / "server/handoff_mcp.py").write_text("", encoding="utf-8")
+    (checkout / "package.json").write_text(json.dumps({"name": "session-handoff"}), encoding="utf-8")
+    checkout_server = checkout / "server/handoff_mcp.py"
+
+    dotfiles = tmp_path / "dotfiles"
+    dotfiles.mkdir()
+    target_file = dotfiles / "codex-config.toml"
+    plugin_block = '[plugins."session-handoff@yuzushi"]\nenabled = true\n\n' if with_plugin else ""
+    original_toml = (
+        "# dotfiles header\n"
+        + plugin_block
+        + f'[mcp_servers.session-handoff]\ncommand = "python3"\nargs = ["{checkout_server}"]\n'
+        + 'tool_timeout_sec = 90\ncwd = "/tmp"\n\n'
+        + '[mcp_servers.session-handoff.env]\nSESSION_HANDOFF_CLIENT = "codex"\nMY_VAR = "keep-me"\n'
+    )
+    target_file.write_text(original_toml, encoding="utf-8")
+    if with_plugin:
+        enable_plugin(home)
+    cfg = home / ".codex/config.toml"
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    if cfg.exists() or cfg.is_symlink():
+        cfg.unlink()
+    cfg.symlink_to(target_file)
+    original_inode = target_file.stat().st_ino
+
+    def disk_mutating_runner(argv):
+        if argv[1:3] == ["mcp", "remove"]:
+            # Simulate native `codex mcp remove` writing through the symlink.
+            target_file.write_text("# dotfiles header\n" + plugin_block, encoding="utf-8")
+        elif argv[1:3] == ["mcp", "add"]:
+            target_file.write_text(
+                "# dotfiles header\n[mcp_servers.session-handoff]\ncommand = \"python3\"\n",
+                encoding="utf-8",
+            )
+
+    monkeypatch.setattr(_setup_impl, "_write_json", lambda *_a, **_k: (_ for _ in ()).throw(OSError("disk full")))
+
+    with pytest.raises(OSError, match="disk full"):
+        _install(home, launcher, disk_mutating_runner)
+
+    assert cfg.is_symlink()
+    assert os.readlink(cfg) == str(target_file)
+    assert target_file.stat().st_ino == original_inode
+    assert target_file.read_text(encoding="utf-8") == original_toml
+
+
+def test_rollback_does_not_clobber_concurrent_writes_to_config_toml(tmp_path, monkeypatch):
+    home, launcher = _codex_home(tmp_path)
+    _install(home, launcher, Runner())
+    checkout = tmp_path / "Documenti/session-handoff"
+    (checkout / "server").mkdir(parents=True)
+    (checkout / "server/handoff_mcp.py").write_text("", encoding="utf-8")
+    (checkout / "package.json").write_text(json.dumps({"name": "session-handoff"}), encoding="utf-8")
+    checkout_server = checkout / "server/handoff_mcp.py"
+    enable_plugin(home)
+    original_toml = (
+        '[plugins."session-handoff@yuzushi"]\nenabled = true\n\n'
+        f'[mcp_servers.session-handoff]\ncommand = "python3"\nargs = ["{checkout_server}"]\n'
+    )
+    write_config(home, original_toml)
+    calls = []
+
+    def runner_with_remove(argv):
+        calls.append(list(argv))
+        if argv[1:3] == ["mcp", "remove"]:
+            write_config(home, '[plugins."session-handoff@yuzushi"]\nenabled = true\n')
+
+    def fail_after_concurrent_edit(*_a, **_k):
+        # Simulate another Codex session editing config.toml between `mcp remove` and rollback.
+        write_config(home, '[plugins."session-handoff@yuzushi"]\nenabled = true\nmodel = "concurrent-edit"\n')
+        raise OSError("disk full")
+
+    monkeypatch.setattr(_setup_impl, "_write_json", fail_after_concurrent_edit)
+
+    with pytest.raises(OSError, match="disk full"):
+        _install(home, launcher, runner_with_remove)
+
+    # Concurrent edit is preserved; rollback fell back to `mcp add` instead of overwriting the file.
+    assert 'model = "concurrent-edit"' in (home / ".codex/config.toml").read_text(encoding="utf-8")
+    assert any(c[1:3] == ["mcp", "add"] and str(checkout_server) in c for c in calls)
+
+
+@pytest.mark.parametrize("symlinked", [False, True])
+def test_claude_rollback_restores_exact_claude_json_in_place(tmp_path, monkeypatch, symlinked):
+    home = tmp_path / "home"
+    launcher = _stub(home / ".local/bin/claude", "claude 1")
+    install_setup(PACKAGE, home, ["claude"], executable_paths={"claude": launcher}, runner=Runner())
+    server = home / BUNDLE / "server/handoff_mcp.py"
+    # Enable Claude plugin.
+    install_path = tmp_path / "claude-plugin-cache"
+    (install_path / "server").mkdir(parents=True)
+    (install_path / "server/handoff_mcp.py").write_text("", encoding="utf-8")
+    (home / ".claude/plugins").mkdir(parents=True, exist_ok=True)
+    (home / ".claude/plugins/installed_plugins.json").write_text(
+        json.dumps({"plugins": {"session-handoff@mp": [{"scope": "user", "installPath": str(install_path)}]}}),
+        encoding="utf-8",
+    )
+    original_json = json.dumps(
+        {
+            "mcpServers": {
+                "session-handoff": {
+                    "command": "python3",
+                    "args": [str(server)],
+                    "env": {"SESSION_HANDOFF_CLIENT": "claude", "EXTRA": "1"},
+                    "customField": True,
+                }
+            },
+            "unrelatedKey": "keep",
+        },
+        indent=2,
+    ) + "\n"
+    claude_json = home / ".claude.json"
+    if symlinked:
+        target = tmp_path / "dotfiles-claude.json"
+        target.write_text(original_json, encoding="utf-8")
+        claude_json.symlink_to(target)
+        orig_ino = target.stat().st_ino
+    else:
+        target = claude_json
+        claude_json.write_text(original_json, encoding="utf-8")
+
+    calls = []
+
+    def claude_runner(argv):
+        calls.append(list(argv))
+        if argv[1:3] == ["mcp", "remove"]:
+            target.write_text(json.dumps({"mcpServers": {}, "unrelatedKey": "keep"}) + "\n", encoding="utf-8")
+
+    monkeypatch.setattr(_setup_impl, "_write_json", lambda *_a, **_k: (_ for _ in ()).throw(OSError("disk full")))
+
+    with pytest.raises(OSError, match="disk full"):
+        install_setup(PACKAGE, home, ["claude"], executable_paths={"claude": launcher}, runner=claude_runner)
+
+    if symlinked:
+        assert claude_json.is_symlink()
+        assert os.readlink(claude_json) == str(target)
+        assert target.stat().st_ino == orig_ino
+    assert target.read_text(encoding="utf-8") == original_json
     assert len(calls) == 1 and calls[0][1:3] == ["mcp", "remove"]
 
 
@@ -936,31 +1086,70 @@ def test_launcher_only_codex_gets_a_complete_mcp_override_preferring_plugin_cach
     assert (home / ".codex/config.toml").read_text() == '[plugins."session-handoff@yuzushi"]\nenabled = true\n'
 
 
-def test_codex_gets_bundle_transport_even_when_plugin_disabled_or_cache_absent(tmp_path, monkeypatch):
-    """After launcher-only setup, disabling the plugin or removing its cache must NOT brick
-    `codex` (including `codex plugin list`) with an env-only transportless override."""
-    # Disabled plugin, no user MCP entry -> falls back to bundle server transport.
+def test_codex_injects_no_mcp_override_when_plugin_disabled_or_cache_absent(tmp_path, monkeypatch):
+    """N5: when the plugin is disabled or its cache is absent (and there is no user MCP entry
+    with command/url), the wrapper injects NO MCP override at all — neither env nor command —
+    so Codex starts cleanly without session-handoff and respects the disable."""
+    from server.session_switch import _with_control_path
+
+    sample = ["plugin", "list"]
+    control = tmp_path / "control.sock"
+
+    # Disabled plugin, no user MCP entry -> no MCP overrides at all.
     home = tmp_path / "disabled"
     enable_plugin(home, enabled=False)
-    settings = _control_settings(monkeypatch, home)
-    assert 'mcp_servers.session-handoff.command="python3"' in settings
-    args_setting = next(s for s in settings if s.startswith("mcp_servers.session-handoff.args="))
-    assert json.loads(args_setting.split("=", 1)[1]) == [str(PACKAGE / "server/handoff_mcp.py")]
+    monkeypatch.setenv("SESSION_HANDOFF_HOME", str(home))
+    assert _with_control_path("codex", sample, control) == sample
 
-    # No config.toml at all -> still supplies bundle transport.
+    # No config.toml at all -> no MCP overrides at all.
     home2 = tmp_path / "fresh"
-    settings2 = _control_settings(monkeypatch, home2)
-    assert 'mcp_servers.session-handoff.command="python3"' in settings2
-    args_setting2 = next(s for s in settings2 if s.startswith("mcp_servers.session-handoff.args="))
-    assert json.loads(args_setting2.split("=", 1)[1]) == [str(PACKAGE / "server/handoff_mcp.py")]
+    monkeypatch.setenv("SESSION_HANDOFF_HOME", str(home2))
+    assert _with_control_path("codex", sample, control) == sample
 
-    # Plugin enabled in config.toml but cache deleted -> falls back to bundle server.
+    # Plugin enabled in config.toml but cache deleted -> no MCP overrides at all.
     home3 = tmp_path / "no-cache"
     write_config(home3, '[plugins."session-handoff@yuzushi"]\nenabled = true\n')
-    settings3 = _control_settings(monkeypatch, home3)
-    assert 'mcp_servers.session-handoff.command="python3"' in settings3
-    args_setting3 = next(s for s in settings3 if s.startswith("mcp_servers.session-handoff.args="))
-    assert json.loads(args_setting3.split("=", 1)[1]) == [str(PACKAGE / "server/handoff_mcp.py")]
+    monkeypatch.setenv("SESSION_HANDOFF_HOME", str(home3))
+    assert _with_control_path("codex", sample, control) == sample
+
+
+def test_codex_unreadable_toml_1_1_config_uses_textual_transport_check(tmp_path, monkeypatch):
+    """N1: when tomllib rejects config.toml (e.g. TOML 1.1 multiline inline table with trailing
+    comma or \\e escape), check textually for [mcp_servers.session-handoff] with command/url.
+    If absent, inject no MCP override (N5) rather than an env-only override."""
+    from server.session_switch import _with_control_path
+
+    control = tmp_path / "control.sock"
+    sample = ["plugin", "list"]
+
+    # TOML 1.1 config without [mcp_servers.session-handoff] -> no MCP overrides at all.
+    home1 = tmp_path / "toml11-no-entry"
+    enable_plugin(home1)
+    write_config(
+        home1,
+        '[plugins."session-handoff@yuzushi"]\nenabled = true\n'
+        '[mcp_servers.other]\ncommand = "foo"\nenv = {\n  A = "1",\n}\n',
+    )
+    assert codex_plugin.read_config(home1) == (None, "unreadable")
+    monkeypatch.setenv("SESSION_HANDOFF_HOME", str(home1))
+    assert _with_control_path("codex", sample, control) == sample
+
+    # TOML 1.1 config WITH [mcp_servers.session-handoff] command -> env-only overrides (like main).
+    home2 = tmp_path / "toml11-with-entry"
+    write_config(
+        home2,
+        'esc = "\\e[0m"\n'
+        '[mcp_servers.session-handoff]\ncommand = "python3"\nargs = ["/some/server/handoff_mcp.py"]\n',
+    )
+    assert codex_plugin.read_config(home2) == (None, "unreadable")
+    monkeypatch.setenv("SESSION_HANDOFF_HOME", str(home2))
+    assert _with_control_path("codex", sample, control) == _main_with_control_path("codex", sample, control)
+
+    # Unreadable directory in place of config.toml -> no MCP overrides at all.
+    home3 = tmp_path / "config-dir"
+    (home3 / ".codex/config.toml").mkdir(parents=True)
+    monkeypatch.setenv("SESSION_HANDOFF_HOME", str(home3))
+    assert _with_control_path("codex", sample, control) == sample
 
 
 def test_codex_transport_args_use_utf8_not_surrogate_pairs_for_non_bmp_paths(tmp_path, monkeypatch):
@@ -986,17 +1175,30 @@ def test_control_overrides_are_byte_identical_to_main_with_user_mcp_or_claude(tm
     monkeypatch.setenv("SESSION_HANDOFF_HOME", str(home))
     assert _with_control_path("claude", sample_args, control) == _main_with_control_path("claude", sample_args, control)
 
-    # Codex with user command entry (with or without active plugin): byte-identical to main.
-    register_mcp(home, "/some/server/handoff_mcp.py")
+    # Codex with user command entry (no plugin): valid TOML, byte-identical to main.
+    write_config(
+        home,
+        '[mcp_servers.session-handoff]\ncommand = "python3"\nargs = ["/some/server/handoff_mcp.py"]\n',
+    )
+    assert codex_plugin.read_config(home)[1] == "ok"
     assert _with_control_path("codex", sample_args, control) == _main_with_control_path("codex", sample_args, control)
 
+    # Codex with user command entry + active plugin: MUST be valid TOML with plugin_active True.
     enable_plugin(home)
-    register_mcp(home, "/some/server/handoff_mcp.py")
+    write_config(
+        home,
+        '[plugins."session-handoff@yuzushi"]\nenabled = true\n'
+        '[mcp_servers.session-handoff]\ncommand = "python3"\nargs = ["/some/server/handoff_mcp.py"]\n',
+    )
+    assert codex_plugin.read_config(home)[1] == "ok"
+    assert codex_plugin.plugin_active(home) is True
     assert _with_control_path("codex", sample_args, control) == _main_with_control_path("codex", sample_args, control)
 
-    # Codex with user url entry: byte-identical to main.
+    # Codex with user url entry + active plugin: valid TOML, byte-identical to main.
     write_config(
         home,
         '[plugins."session-handoff@yuzushi"]\nenabled = true\n[mcp_servers.session-handoff]\nurl = "https://x/mcp"\n',
     )
+    assert codex_plugin.read_config(home)[1] == "ok"
+    assert codex_plugin.plugin_active(home) is True
     assert _with_control_path("codex", sample_args, control) == _main_with_control_path("codex", sample_args, control)

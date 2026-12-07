@@ -8,6 +8,7 @@ Nothing in this module writes to the Codex home.
 
 from __future__ import annotations
 
+from functools import cmp_to_key
 import json
 import os
 import re
@@ -55,7 +56,11 @@ _BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
 _SPACE_DATETIME = re.compile(
     r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})?(?=$|[\s,\]}#])"
 )
-_SEMVER_DIR = re.compile(r"^v?(\d+)\.(\d+)(?:\.(\d+))?(?:-(.+))?$")
+_SEMVER_DIR = re.compile(
+    r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+    r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
+    r"(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$"
+)
 _ESCAPES = {"b": "\b", "t": "\t", "n": "\n", "f": "\f", "r": "\r", '"': '"', "\\": "\\"}
 
 
@@ -335,64 +340,109 @@ def read_config(home: Path | None) -> tuple[dict[str, Any] | None, str]:
 # ---------------------------------------------------------------------- probes
 
 
-def _version_sort_key(version_dir: Path) -> tuple[int, tuple[int, int, int, int, str], float, str]:
-    match = _SEMVER_DIR.match(version_dir.name)
-    try:
-        mtime = version_dir.stat().st_mtime
-    except OSError:
-        mtime = 0.0
-    if match:
-        major, minor, patch, pre = match.groups()
-        return (
-            1,
-            (int(major), int(minor), int(patch or 0), 0 if pre else 1, pre or ""),
-            mtime,
-            version_dir.name,
-        )
-    return (0, (0, 0, 0, 0, ""), mtime, version_dir.name)
+def _parse_semver(name: str) -> tuple[int, int, int, int, tuple[tuple[int, int | str], ...]] | None:
+    match = _SEMVER_DIR.match(name)
+    if not match:
+        return None
+    major, minor, patch, pre, _build = match.groups()
+    if pre is None:
+        return (int(major), int(minor), int(patch), 1, ())
+    pre_parts: list[tuple[int, int | str]] = []
+    for part in pre.split("."):
+        if part.isdigit():
+            if len(part) > 1 and part.startswith("0"):
+                return None
+            pre_parts.append((0, int(part)))
+        else:
+            pre_parts.append((1, part))
+    return (int(major), int(minor), int(patch), 0, tuple(pre_parts))
+
+
+def _compare_version_names(a: str, b: str) -> int:
+    """Reproduce Codex 0.173's version comparator: strict SemVer when both parse, else lexicographical."""
+    va = _parse_semver(a)
+    vb = _parse_semver(b)
+    if va is not None and vb is not None and va != vb:
+        return -1 if va < vb else 1
+    if a != b:
+        return -1 if a < b else 1
+    return 0
 
 
 def _cached_plugin_server(home: Path | None, marketplace: str) -> Path | None:
     if not marketplace or marketplace in {".", ".."} or "/" in marketplace or "\\" in marketplace:
         return None
-    base = codex_home(home) / "plugins/cache" / marketplace / PLUGIN_NAME
+    cache_root = codex_home(home) / "plugins/cache"
     try:
-        versions = [
-            entry
-            for entry in base.iterdir()
-            if entry.is_dir() and (entry / "server/handoff_mcp.py").is_file()
-        ]
-    except OSError:
+        resolved_cache = cache_root.resolve(strict=True)
+    except (OSError, RuntimeError):
         return None
+    base = cache_root / marketplace / PLUGIN_NAME
+    try:
+        if base.is_symlink() or not base.is_dir():
+            return None
+        resolved_base = base.resolve(strict=True)
+        if not resolved_base.is_relative_to(resolved_cache):
+            return None
+        entries = sorted(base.iterdir(), key=lambda entry: entry.name)
+    except (OSError, RuntimeError):
+        return None
+    versions: list[Path] = []
+    for entry in entries:
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        server = entry / "server/handoff_mcp.py"
+        try:
+            if not server.is_file():
+                continue
+            resolved_entry = entry.resolve(strict=True)
+            resolved_server = server.resolve(strict=True)
+            if not resolved_entry.is_relative_to(resolved_cache):
+                continue
+            if not resolved_server.is_relative_to(resolved_entry):
+                continue
+        except (OSError, RuntimeError):
+            continue
+        versions.append(entry)
     if not versions:
         return None
-    best = max(versions, key=_version_sort_key)
-    return best / "server/handoff_mcp.py"
+    for entry in versions:
+        if entry.name == "local":
+            return entry / "server/handoff_mcp.py"
+    versions.sort(key=cmp_to_key(lambda a, b: _compare_version_names(a.name, b.name)))
+    return versions[-1] / "server/handoff_mcp.py"
 
 
-def active_plugin_server(home: Path | None) -> Path | None:
-    """Return the cached ``server/handoff_mcp.py`` of an active Codex plugin, if any.
-
-    Consistent with Codex, a ``[plugins."session-handoff@<marketplace>"]`` table is
-    treated as enabled unless ``enabled = false`` is set explicitly.
-    """
-    document, _status = read_config(home)
+def _active_plugin_server_from_doc(home: Path | None, document: dict[str, Any] | None) -> Path | None:
     plugins = document.get("plugins") if isinstance(document, dict) else None
     if not isinstance(plugins, dict):
         return None
-    candidates: list[Path] = []
+    marketplaces: list[str] = []
     for key, table in plugins.items():
         name, separator, marketplace = key.partition("@")
         if name != PLUGIN_NAME or not separator:
             continue
         if not isinstance(table, dict) or table.get("enabled") is False:
             continue
+        marketplaces.append(marketplace)
+    for marketplace in sorted(marketplaces):
         cached = _cached_plugin_server(home, marketplace)
         if cached is not None:
-            candidates.append(cached)
-    if not candidates:
-        return None
-    return max(candidates, key=lambda server: _version_sort_key(server.parent.parent))
+            return cached
+    return None
+
+
+def active_plugin_server(home: Path | None) -> Path | None:
+    """Return the cached ``server/handoff_mcp.py`` of an active Codex plugin, if any.
+
+    Consistent with Codex 0.173:
+    - a ``[plugins."session-handoff@<marketplace>"]`` table is enabled unless ``enabled = false``,
+    - enabled marketplaces are checked in ascending marketplace-name order,
+    - inside a marketplace's cache, ``local`` wins first, then strict SemVer / lexicographical max,
+    - symlink version directories and symlinks resolving outside the cache are ignored.
+    """
+    document, _status = read_config(home)
+    return _active_plugin_server_from_doc(home, document)
 
 
 def plugin_active(home: Path | None) -> bool:
@@ -420,6 +470,214 @@ def has_user_mcp_entry(home: Path | None) -> bool:
     document, _status = read_config(home)
     servers = document.get("mcp_servers") if isinstance(document, dict) else None
     return isinstance(servers, dict) and servers.get(MCP_NAME) is not None
+
+
+class _TomlTransportScanner:
+    """Tolerant textual scanner for ``mcp_servers.session-handoff`` with ``command`` or ``url``.
+
+    Used when ``tomllib`` rejects ``config.toml`` (for example, TOML 1.1 features
+    accepted by Codex 0.173 such as multiline inline tables with trailing commas or
+    ``\\e`` escapes).
+    """
+
+    _TARGET = ("mcp_servers", MCP_NAME)
+    _TRANSPORT_KEYS = {("mcp_servers", MCP_NAME, "command"), ("mcp_servers", MCP_NAME, "url")}
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.pos = 0
+        self.length = len(text)
+
+    def _peek(self) -> str:
+        return self.text[self.pos : self.pos + 1]
+
+    def _skip_inline(self) -> None:
+        while self.pos < self.length and self.text[self.pos] in (" ", "\t"):
+            self.pos += 1
+
+    def _skip_comment(self) -> None:
+        if self._peek() == "#":
+            nl = self.text.find("\n", self.pos)
+            self.pos = self.length if nl == -1 else nl
+
+    def _skip_blank(self) -> None:
+        while self.pos < self.length:
+            ch = self.text[self.pos]
+            if ch in (" ", "\t", "\r", "\n"):
+                self.pos += 1
+            elif ch == "#":
+                self._skip_comment()
+            else:
+                return
+
+    def _skip_to_next_line(self) -> None:
+        nl = self.text.find("\n", self.pos)
+        self.pos = self.length if nl == -1 else nl + 1
+
+    def _read_string(self) -> str | None:
+        quote = self._peek()
+        if quote not in ('"', "'"):
+            return None
+        multi = self.text.startswith(quote * 3, self.pos)
+        self.pos += 3 if multi else 1
+        out: list[str] = []
+        while self.pos < self.length:
+            ch = self.text[self.pos]
+            if multi and self.text.startswith(quote * 3, self.pos):
+                run = 0
+                while self.pos + run < self.length and self.text[self.pos + run] == quote:
+                    run += 1
+                self.pos += run
+                if run > 3:
+                    out.append(quote * (run - 3))
+                return "".join(out)
+            if not multi and ch == quote:
+                self.pos += 1
+                return "".join(out)
+            if not multi and ch == "\n":
+                return None
+            if quote == '"' and ch == "\\":
+                self.pos += 1
+                if self.pos < self.length:
+                    esc = self.text[self.pos]
+                    out.append(_ESCAPES.get(esc, esc))
+                    self.pos += 1
+                continue
+            out.append(ch)
+            self.pos += 1
+        return None
+
+    def _read_key_path(self) -> list[str] | None:
+        parts: list[str] = []
+        while True:
+            self._skip_inline()
+            ch = self._peek()
+            if ch in ('"', "'"):
+                part = self._read_string()
+                if part is None:
+                    return None
+                parts.append(part)
+            else:
+                match = _BARE_KEY.match(self.text, self.pos)
+                if not match:
+                    return None
+                parts.append(match.group())
+                self.pos = match.end()
+            self._skip_inline()
+            if self._peek() == ".":
+                self.pos += 1
+                continue
+            return parts
+
+    def _skip_value(self) -> None:
+        self._skip_inline()
+        ch = self._peek()
+        if ch in ('"', "'"):
+            self._read_string()
+            return
+        if ch in ("[", "{"):
+            close = "]" if ch == "[" else "}"
+            self.pos += 1
+            while self.pos < self.length:
+                self._skip_blank()
+                if self._peek() == close:
+                    self.pos += 1
+                    return
+                if self._peek() in ('"', "'"):
+                    self._read_string()
+                elif self._peek() in ("[", "{"):
+                    self._skip_value()
+                else:
+                    self.pos += 1
+            return
+        while self.pos < self.length and self.text[self.pos] not in ("\n", "\r", "#", ",", "]", "}"):
+            self.pos += 1
+
+    def _inline_table_has_transport(self) -> bool:
+        if self._peek() != "{":
+            return False
+        self.pos += 1
+        while self.pos < self.length:
+            self._skip_blank()
+            if self._peek() == "}":
+                self.pos += 1
+                return False
+            key_path = self._read_key_path()
+            if not key_path:
+                while self.pos < self.length and self.text[self.pos] not in (",", "}", "\n"):
+                    self.pos += 1
+                if self._peek() == ",":
+                    self.pos += 1
+                continue
+            self._skip_blank()
+            if self._peek() != "=":
+                continue
+            self.pos += 1
+            self._skip_blank()
+            if key_path == ["command"] or key_path == ["url"]:
+                return True
+            self._skip_value()
+            self._skip_blank()
+            if self._peek() == ",":
+                self.pos += 1
+        return False
+
+    def has_transport(self) -> bool:
+        current_table: tuple[str, ...] = ()
+        while self.pos < self.length:
+            self._skip_blank()
+            if self.pos >= self.length:
+                return False
+            ch = self._peek()
+            if ch == "[":
+                is_array = self.text.startswith("[[", self.pos)
+                self.pos += 2 if is_array else 1
+                path = self._read_key_path()
+                closing = "]]" if is_array else "]"
+                if path and self.text.startswith(closing, self.pos):
+                    self.pos += len(closing)
+                    current_table = () if is_array else tuple(path)
+                self._skip_to_next_line()
+                continue
+            key_path = self._read_key_path()
+            if not key_path:
+                self._skip_to_next_line()
+                continue
+            self._skip_inline()
+            if self._peek() != "=":
+                self._skip_to_next_line()
+                continue
+            self.pos += 1
+            self._skip_inline()
+            full_path = current_table + tuple(key_path)
+            if full_path in self._TRANSPORT_KEYS:
+                return True
+            if full_path == self._TARGET and self._peek() == "{":
+                if self._inline_table_has_transport():
+                    return True
+            else:
+                self._skip_value()
+            self._skip_inline()
+            self._skip_comment()
+            if self._peek() == "\r":
+                self.pos += 1
+            if self._peek() == "\n":
+                self.pos += 1
+        return False
+
+
+def text_has_user_mcp_transport(text: str) -> bool:
+    """Textual fallback for ``[mcp_servers.session-handoff]`` with ``command`` or ``url``."""
+    return _TomlTransportScanner(text).has_transport()
+
+
+def config_text_has_user_mcp_transport(home: Path | None) -> bool:
+    """True when ``config.toml`` textually defines ``mcp_servers.session-handoff`` with ``command`` or ``url``."""
+    try:
+        text = _config_path(home).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+    return text_has_user_mcp_transport(text)
 
 
 def _is_session_handoff_checkout(root: Path) -> bool:

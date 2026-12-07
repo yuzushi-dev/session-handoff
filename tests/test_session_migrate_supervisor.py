@@ -22,7 +22,13 @@ class FakeProcess:
         self.returncode = 137
 
 
-def test_supervisor_migrates_after_stopping_source_and_resumes_target(tmp_path):
+def test_supervisor_migrates_after_stopping_source_and_resumes_target(tmp_path, monkeypatch):
+    codex_home = tmp_path / "codex"
+    codex_home.mkdir()
+    (codex_home / "config.toml").write_text(
+        '[mcp_servers.session-handoff]\ncommand = "python3"\n', encoding="utf-8"
+    )
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
     calls = []
     migrated = []
 

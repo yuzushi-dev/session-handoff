@@ -134,6 +134,11 @@ def _user_mcp_entry(client: str, home: Path) -> dict[str, object] | None:
     return module.user_mcp_entry(home)
 
 
+def _client_config_path(client: str, home: Path) -> Path:
+    module = claude_plugin if client == "claude" else codex_plugin
+    return module.config_path(home)
+
+
 def _validate_clients(clients: list[str]) -> list[str]:
     selected = list(dict.fromkeys(clients))
     if not selected or any(client not in CLIENTS for client in selected):
@@ -519,16 +524,42 @@ def _restore(path: Path, snapshot: tuple[str, bytes | str, int] | None) -> None:
         path.chmod(mode)
 
 
-def _restore_file_atomic(path: Path, snapshot: tuple[str, bytes | str, int] | None) -> None:
-    if snapshot is None or snapshot[0] != "file":
-        _restore(path, snapshot)
+def _capture_config_content(path: Path) -> tuple[bytes, int] | None:
+    """Snapshot config file bytes and mode, following symlinks."""
+    try:
+        if not path.is_file():
+            return None
+        return (path.read_bytes(), path.stat().st_mode & 0o777)
+    except OSError:
+        return None
+
+
+def _read_config_bytes(path: Path) -> bytes | None:
+    try:
+        if not path.is_file():
+            return None
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
+def _restore_config_in_place(path: Path, data: bytes, mode: int) -> None:
+    """Restore config bytes; for symlinks rewrite the target in place without replacing the link."""
+    if path.is_symlink():
+        target = path.resolve(strict=False)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with open(target, "wb") as stream:
+            stream.write(data)
         return
-    _, value, mode = snapshot
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.rollback.tmp")
-    temporary.write_bytes(value)
-    temporary.chmod(mode)
-    os.replace(temporary, path)
+    try:
+        temporary.write_bytes(data)
+        temporary.chmod(mode)
+        os.replace(temporary, path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 def _mark_notice_uninstalled(home: Path) -> None:
@@ -658,6 +689,12 @@ def install_setup(
                 raise SetupError(f"launcher backup already exists: {backup}")
             if not launcher.parent.exists() or not os.access(launcher.parent, os.W_OK):
                 raise SetupError(f"launcher directory is not writable: {launcher.parent}")
+            if (
+                client in managed
+                and not (launcher.exists() or launcher.is_symlink())
+                and not target.exists()
+            ):
+                raise SetupError(f"managed launcher is missing: {launcher}")
 
         staging: Path | None = _stage_bundle(
             package_root,
@@ -672,15 +709,7 @@ def install_setup(
         launcher_changes: list[tuple[Path, Path | None, tuple[str, bytes | str, int] | None]] = []
         registered: list[tuple[str, Path]] = []
         orphaned: list[str] = []
-        removed_registrations: list[
-            tuple[
-                str,
-                Path,
-                dict[str, object] | None,
-                Path | None,
-                tuple[str, bytes | str, int] | None,
-            ]
-        ] = []
+        removed_registrations: list[dict[str, object]] = []
         try:
             if bundle.exists():
                 old_bundle = Path(tempfile.mkdtemp(prefix=f".{bundle.name}.rollback-", dir=bundle.parent))
@@ -716,8 +745,8 @@ def install_setup(
                     # user entry, matched by server path; never when foreign or unknown.
                     if registered_before and _user_mcp_state(client, home, server) == "ours":
                         original_entry = _user_mcp_entry(client, home)
-                        cfg_path = codex_plugin.config_path(home) if client == "codex" else None
-                        cfg_before = _capture(cfg_path) if cfg_path is not None else None
+                        cfg_path = _client_config_path(client, home)
+                        cfg_before = _capture_config_content(cfg_path)
                         command = _mcp_command(client, executable, "remove")
                         try:
                             runner(command)
@@ -733,19 +762,39 @@ def install_setup(
                                 file=sys.stderr,
                             )
                         else:
+                            cfg_after = _read_config_bytes(cfg_path)
                             removed_registrations.append(
-                                (client, executable, original_entry, cfg_path, cfg_before)
+                                {
+                                    "client": client,
+                                    "executable": executable,
+                                    "original_entry": original_entry,
+                                    "cfg_path": cfg_path,
+                                    "cfg_before": cfg_before,
+                                    "disk_modified": cfg_before is not None and cfg_after != cfg_before[0],
+                                    "cfg_expected": cfg_after,
+                                }
                             )
                     continue
+                removal_record: dict[str, object] | None = None
                 if registered_before:
                     original_entry = _user_mcp_entry(client, home)
-                    cfg_path = codex_plugin.config_path(home) if client == "codex" else None
-                    cfg_before = _capture(cfg_path) if cfg_path is not None else None
+                    cfg_path = _client_config_path(client, home)
+                    cfg_before = _capture_config_content(cfg_path)
                     runner(_mcp_command(client, executable, "remove"))
-                    removed_registrations.append(
-                        (client, executable, original_entry, cfg_path, cfg_before)
-                    )
+                    cfg_after = _read_config_bytes(cfg_path)
+                    removal_record = {
+                        "client": client,
+                        "executable": executable,
+                        "original_entry": original_entry,
+                        "cfg_path": cfg_path,
+                        "cfg_before": cfg_before,
+                        "disk_modified": cfg_before is not None and cfg_after != cfg_before[0],
+                        "cfg_expected": cfg_after,
+                    }
+                    removed_registrations.append(removal_record)
                 runner(_mcp_add_command(client, executable, server))
+                if removal_record is not None:
+                    removal_record["cfg_expected"] = _read_config_bytes(removal_record["cfg_path"])
                 registered.append((client, executable))
 
             for client in all_clients:
@@ -803,21 +852,33 @@ def install_setup(
                     os.replace(moved_to, launcher)
                 else:
                     _restore(launcher, snapshot)
+            restorable_configs: dict[str, tuple[Path, tuple[bytes, int]]] = {}
+            for record in removed_registrations:
+                client_name = record["client"]
+                cfg_path = record["cfg_path"]
+                cfg_before = record["cfg_before"]
+                if (
+                    record["disk_modified"]
+                    and isinstance(cfg_path, Path)
+                    and isinstance(cfg_before, tuple)
+                    and _read_config_bytes(cfg_path) == record["cfg_expected"]
+                ):
+                    restorable_configs[str(client_name)] = (cfg_path, cfg_before)
             for client, executable in reversed(registered):
+                if client in restorable_configs:
+                    continue
                 try:
                     runner(_mcp_command(client, executable, "remove"))
                 except (OSError, subprocess.CalledProcessError, RuntimeError):
                     pass
-            for client, executable, original_entry, cfg_path, cfg_before in reversed(
-                removed_registrations
-            ):
+            for record in reversed(removed_registrations):
+                client = str(record["client"])
+                executable = record["executable"]
+                original_entry = record["original_entry"]
                 try:
-                    if (
-                        cfg_path is not None
-                        and cfg_before is not None
-                        and _capture(cfg_path) != cfg_before
-                    ):
-                        _restore_file_atomic(cfg_path, cfg_before)
+                    if client in restorable_configs:
+                        restore_path, (data, mode) = restorable_configs[client]
+                        _restore_config_in_place(restore_path, data, mode)
                     else:
                         runner(_mcp_restore_command(client, executable, server, original_entry))
                 except (OSError, subprocess.CalledProcessError, RuntimeError):

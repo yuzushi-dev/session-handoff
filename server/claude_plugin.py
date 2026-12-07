@@ -31,6 +31,11 @@ def _claude_json_path(home: Path) -> Path:
     return home / ".claude.json"
 
 
+def config_path(home: Path) -> Path:
+    """Return the path to ``.claude.json`` for user-scope MCP entries."""
+    return _claude_json_path(home)
+
+
 def plugin_active(home: Path) -> bool:
     """True when the user-scope Claude plugin ``session-handoff@<marketplace>`` is active.
 

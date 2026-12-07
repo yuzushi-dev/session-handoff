@@ -1,4 +1,5 @@
 import json
+import os
 import stat
 import subprocess
 import threading
@@ -173,6 +174,9 @@ def test_managed_launcher_forwards_host_help_flag(tmp_path):
     home = tmp_path / "home"
     bin_dir = home / ".local/bin"
     bin_dir.mkdir(parents=True)
+    codex_config = home / ".codex/config.toml"
+    codex_config.parent.mkdir(parents=True)
+    codex_config.write_text('[mcp_servers.session-handoff]\ncommand = "python3"\n', encoding="utf-8")
     seen = tmp_path / "args.json"
     original = bin_dir / "codex"
     original.write_text(
@@ -192,7 +196,11 @@ def test_managed_launcher_forwards_host_help_flag(tmp_path):
         runner=runner,
     )
 
-    result = subprocess.run([str(bin_dir / "codex"), "--help"], check=False)
+    result = subprocess.run(
+        [str(bin_dir / "codex"), "--help"],
+        env={**os.environ, "HOME": str(home)},
+        check=False,
+    )
 
     assert result.returncode == 0
     args = json.loads(seen.read_text(encoding="utf-8"))

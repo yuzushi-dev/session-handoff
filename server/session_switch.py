@@ -678,21 +678,21 @@ def _resume_args(client: str, session_id: str) -> list[str]:
 def _with_control_path(client: str, args: list[str], control: Path) -> list[str]:
     if client != "codex":
         return list(args)
+    mode, server = _codex_mcp_override()
+    if mode == "none":
+        return list(args)
     settings = [
         f"mcp_servers.session-handoff.env.{CONTROL_PATH_ENV}={json.dumps(str(control))}",
         f"mcp_servers.session-handoff.env.{CONTROL_PROTOCOL_ENV}={json.dumps(CONTROL_PROTOCOL_VERSION)}",
         f"mcp_servers.session-handoff.env.{CLIENT_ENV}={json.dumps(client)}",
     ]
-    if _codex_needs_mcp_transport():
+    if mode == "full" and server is not None:
         # config.toml has no [mcp_servers.session-handoff] table with a transport
-        # (e.g. launcher-only setup, whether the plugin is currently enabled or
-        # disabled, or a fresh config).  The env overrides above would then create
-        # a table without a transport, which Codex rejects ("invalid transport") and
-        # refuses to start.  Give the override its transport (preferring the enabled
-        # plugin's cached server so updates do not lag behind the bundle); it
-        # replaces the plugin's entry of the same name for this run and writes
+        # (launcher-only setup with an active Codex plugin).  The env overrides
+        # alone would create a transportless table that Codex rejects ("invalid
+        # transport").  Supply the active plugin's cached server as the transport;
+        # it replaces the plugin's entry of the same name for this run and writes
         # nothing to config.toml.
-        server = _codex_mcp_server_path()
         settings += [
             'mcp_servers.session-handoff.command="python3"',
             f"mcp_servers.session-handoff.args={json.dumps([str(server)], ensure_ascii=False)}",
@@ -706,28 +706,41 @@ def _codex_supervisor_home() -> Path:
     return Path(selected).expanduser() if selected else Path.home()
 
 
-def _codex_needs_mcp_transport() -> bool:
+def _codex_mcp_override() -> tuple[str, Path | None]:
+    """Choose the ``-c mcp_servers.session-handoff.*`` overrides for a Codex launch.
+
+    - ``("env_only", None)``: user config defines ``[mcp_servers.session-handoff]``
+      with ``command`` or ``url`` (byte-identical to ``main``).
+    - ``("full", server)``: no user transport, active Codex plugin cached at ``server``.
+    - ``("none", None)``: no user transport and no active plugin (disabled, missing
+      cache, missing config, or unreadable config with no textual transport): pass no
+      MCP override so Codex starts cleanly and respects a disabled plugin.
+    """
     home = _codex_supervisor_home()
     try:
         document, status = codex_plugin.read_config(home)
     except Exception:
-        return False
+        return ("none", None)
+    if status == "ok":
+        servers = document.get("mcp_servers") if isinstance(document, dict) else None
+        entry = servers.get("session-handoff") if isinstance(servers, dict) else None
+        if isinstance(entry, dict) and ("command" in entry or "url" in entry):
+            return ("env_only", None)
+        try:
+            cached = codex_plugin._active_plugin_server_from_doc(home, document)
+        except Exception:
+            cached = None
+        if cached is not None:
+            return ("full", cached)
+        return ("none", None)
     if status == "unreadable":
-        return False
-    servers = document.get("mcp_servers") if isinstance(document, dict) else None
-    entry = servers.get("session-handoff") if isinstance(servers, dict) else None
-    return not (isinstance(entry, dict) and ("command" in entry or "url" in entry))
-
-
-def _codex_mcp_server_path() -> Path:
-    home = _codex_supervisor_home()
-    try:
-        cached = codex_plugin.active_plugin_server(home)
-    except Exception:
-        cached = None
-    if cached is not None:
-        return cached
-    return Path(__file__).resolve().with_name("handoff_mcp.py")
+        try:
+            if codex_plugin.config_text_has_user_mcp_transport(home):
+                return ("env_only", None)
+        except Exception:
+            pass
+        return ("none", None)
+    return ("none", None)
 
 
 def _managed_launcher(executable: str, client: str) -> Path | None:
