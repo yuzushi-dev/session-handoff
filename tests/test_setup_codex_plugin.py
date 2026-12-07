@@ -558,3 +558,41 @@ def test_a_reduced_payload_points_at_npx_only_for_the_client_it_cannot_set_up(tm
 def test_the_skill_does_not_push_npx_at_clients_that_are_set_up():
     skill = (PACKAGE / "skills/session-handoff/SKILL.md").read_text(encoding="utf-8")
     assert "never suggest setup" in skill and "for a client it leaves out" in skill
+
+
+# ------------------------------------------- the supervised launch must keep Codex startable
+
+
+def _control_settings(monkeypatch, home: Path) -> list[str]:
+    from server.session_switch import _with_control_path
+
+    monkeypatch.setenv("SESSION_HANDOFF_HOME", str(home))
+    args = _with_control_path("codex", ["resume", "abc"], home / "control.sock")
+    return [args[index + 1] for index, value in enumerate(args) if value == "-c"]
+
+
+def test_launcher_only_codex_gets_a_complete_mcp_override_not_a_transportless_table(tmp_path, monkeypatch):
+    """Env-only `-c mcp_servers.session-handoff.env.*` without a command makes Codex 0.173
+    exit with "invalid transport": the launcher-only wrapper would break `codex` entirely."""
+    home = tmp_path / "home"
+    enable_plugin(home)
+
+    settings = _control_settings(monkeypatch, home)
+
+    assert any(s.startswith("mcp_servers.session-handoff.env.SESSION_HANDOFF_CONTROL=") for s in settings)
+    assert 'mcp_servers.session-handoff.command="python3"' in settings
+    args = next(s for s in settings if s.startswith("mcp_servers.session-handoff.args="))
+    assert json.loads(args.split("=", 1)[1]) == [str(PACKAGE / "server/handoff_mcp.py")]
+    assert (home / ".codex/config.toml").read_text() == '[plugins."session-handoff@yuzushi"]\nenabled = true\n'
+
+
+def test_control_overrides_are_unchanged_when_codex_has_its_own_mcp_entry_or_no_plugin(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    assert not any(".command" in s or ".args" in s for s in _control_settings(monkeypatch, home))  # no plugin
+
+    enable_plugin(home)
+    register_mcp(home, "/some/server/handoff_mcp.py")  # a user entry carries the transport
+    assert not any(".command" in s or ".args" in s for s in _control_settings(monkeypatch, home))
+
+    write_config(home, '[plugins."session-handoff@yuzushi"]\nenabled = true\n[mcp_servers.session-handoff]\nurl = "https://x/mcp"\n')
+    assert not any(".command" in s or ".args" in s for s in _control_settings(monkeypatch, home))

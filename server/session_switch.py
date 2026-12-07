@@ -29,10 +29,11 @@ from typing import Any, Callable
 
 try:
     from .migration import MigrationError, migrate_session, migration_telemetry_summary
-    from . import telemetry
+    from . import codex_plugin, telemetry
     from .version import PACKAGE_VERSION
 except ImportError:
     from migration import MigrationError, migrate_session, migration_telemetry_summary
+    import codex_plugin  # type: ignore[no-redef]
     import telemetry  # type: ignore[no-redef]
     from version import PACKAGE_VERSION
 
@@ -682,8 +683,33 @@ def _with_control_path(client: str, args: list[str], control: Path) -> list[str]
         f"mcp_servers.session-handoff.env.{CONTROL_PROTOCOL_ENV}={json.dumps(CONTROL_PROTOCOL_VERSION)}",
         f"mcp_servers.session-handoff.env.{CLIENT_ENV}={json.dumps(client)}",
     ]
+    if _codex_plugin_supplies_the_mcp_server():
+        # Launcher-only setup: the plugin provides the MCP server and config.toml has no
+        # [mcp_servers.session-handoff] table.  The env overrides above would then create
+        # a table without a transport, which Codex rejects ("invalid transport") and
+        # refuses to start.  Give the override its transport; it replaces the plugin's
+        # entry of the same name for this run and writes nothing to config.toml.
+        server = Path(__file__).resolve().with_name("handoff_mcp.py")
+        settings += [
+            'mcp_servers.session-handoff.command="python3"',
+            f"mcp_servers.session-handoff.args={json.dumps([str(server)])}",
+        ]
     prefix = [item for setting in settings if setting not in args for item in ("-c", setting)]
     return [*prefix, *args]
+
+
+def _codex_plugin_supplies_the_mcp_server() -> bool:
+    selected = os.environ.get("SESSION_HANDOFF_HOME")
+    home = Path(selected).expanduser() if selected else Path.home()
+    try:
+        if not codex_plugin.plugin_active(home):
+            return False
+        document, _status = codex_plugin.read_config(home)
+        servers = document.get("mcp_servers") if isinstance(document, dict) else None
+        entry = servers.get("session-handoff") if isinstance(servers, dict) else None
+    except Exception:
+        return False
+    return not (isinstance(entry, dict) and ("command" in entry or "url" in entry))
 
 
 def _managed_launcher(executable: str, client: str) -> Path | None:
