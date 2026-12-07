@@ -112,4 +112,6 @@ under `plugins/cache/`), `setup --client codex` installs the launcher only: no
 `[mcp_servers.session-handoff]` entry and no `~/.codex/skills` copy, because the
 plugin provides both. That is also what the SessionStart onboarding runs from
 the slim payload. `session-handoff doctor` flags a leftover user MCP entry or
-skill as `duplicate_mcp` / `duplicate_skill`.
+skill as `duplicate_mcp` / `duplicate_skill`. A freshly installed plugin's hooks
+stay untrusted until the user trusts them in Codex, so the automatic setup
+starts from the session after that.
