@@ -281,7 +281,7 @@ def test_failed_mcp_removal_warns_and_stays_tracked(tmp_path, capsys, client):
     install_setup(PACKAGE, home, [client], executable_paths={client: launcher}, runner=failing)
 
     err = capsys.readouterr().err
-    assert "could not remove" in err and f"{client} mcp" in err and "mcp remove" in err
+    assert "could not remove" in err and f"{client} plugin" in err and "mcp remove" in err
     state = state_of(home)
     assert state["launcher_only"] == [client] and state["mcp_orphans"] == [client]
     # the next setup retries, and the orphan flag clears once the removal works

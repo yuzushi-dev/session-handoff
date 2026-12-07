@@ -38,7 +38,7 @@ carries benchmarks, tests, promo media, and npm scripts and devDependencies, so
 the marketplace entry points at a generated payload instead of `main`.
 
 `scripts/build_claude_payload.py` builds that payload from an explicit
-allowlist of files tracked in git at `HEAD` (37 files, roughly 0.6 MB:
+allowlist of files tracked in git at `HEAD` (38 files, roughly 0.6 MB:
 `.claude-plugin/`, `.mcp.json`, `hooks/`, `server/*.py`, `bin/session-handoff`,
 the skill, the command, `types/`, `README.md`, `LICENSE`, and a reduced
 `package.json` with only name, version, description, license, bin, and the
@@ -70,8 +70,46 @@ files when it records a commit.
 Note: `session-handoff doctor` run from the Claude payload reports a different
 `content_sha256` content hash than the full npm build. This is expected:
 `content_hash()` hashes the files listed in `package.json`'s `files` field, and
-the reduced Claude payload ships only the 37 Claude runtime files rather than
+the reduced Claude payload ships only the 38 Claude runtime files rather than
 the full npm package.
 
-Codex and npm keep installing from `main` and the npm package; only the Claude
-marketplace uses the `claude-v<version>` ref.
+npm keeps installing from the npm package; the Claude marketplace uses the
+`claude-v<version>` ref and the Codex marketplace the `codex-v<version>` ref
+described below.
+
+## Codex plugin payload
+
+Codex also installs the whole referenced ref into its plugin cache, and it does
+not honor `.codexignore`: installing `main` put 223 files (benchmarks, tests,
+docs, UI sources) in the cache. The Codex marketplace therefore points at a
+generated payload too.
+
+`scripts/build_codex_payload.py` is the same engine as the Claude one with the
+Codex allowlist (33 files, roughly 0.55 MB): `.codex-plugin/plugin.json`,
+`hooks/hooks.json` with the two hook scripts and the `server/*.py` modules it
+runs, `bin/session-handoff`, the skill, the plugin icon, `LICENSE`, and a
+reduced `package.json` with the `sessionHandoffPayload: "codex"` marker. No
+README, docs, tests, benchmark, UI bundle, screenshot, Claude manifest, commands
+or Claude mod. The build also fails when a manifest path or a script run by
+`hooks/hooks.json` is not in the payload.
+
+       python3 scripts/build_codex_payload.py --commit-branch
+
+This records the local orphan branch `codex-plugin` and the local tag
+`codex-v<version>`; nothing is pushed. Publishing is the same explicit step:
+
+       git push origin codex-plugin codex-v<version>
+
+Point the Codex marketplace entry at the tag:
+
+       "source": { "source": "url", "url": "https://github.com/yuzushi-dev/session-handoff.git", "ref": "codex-v<version>" }
+
+`python3 scripts/build_claude_payload.py --target codex` builds the same thing.
+
+When the Codex plugin is enabled (a `[plugins."session-handoff@<marketplace>"]`
+table with `enabled = true` in `$CODEX_HOME/config.toml`, and the plugin cached
+under `plugins/cache/`), `setup --client codex` installs the launcher only: no
+`[mcp_servers.session-handoff]` entry and no `~/.codex/skills` copy, because the
+plugin provides both. That is also what the SessionStart onboarding runs from
+the slim payload. `session-handoff doctor` flags a leftover user MCP entry or
+skill as `duplicate_mcp` / `duplicate_skill`.
