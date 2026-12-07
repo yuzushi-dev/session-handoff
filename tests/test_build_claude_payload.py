@@ -58,7 +58,7 @@ def test_allowlist_is_minimal_and_complete():
         "skills/session-handoff/SKILL.md", "types/index.d.ts",
     ):
         assert required in files
-    assert len(files) < 50
+    assert len(files) == 37
     assert not any(name.startswith(("tests/", "benchmark/", "docs/", "ui/", "assets/", "node_modules/")) for name in files)
     assert not any(name.endswith((".mp4", ".gif")) for name in files)
 

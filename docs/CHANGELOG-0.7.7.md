@@ -13,9 +13,11 @@ Claude plugin payload and plugin-aware setup release.
 
 ## Known issue
 
-Claude Code's native updater can overwrite the session-handoff wrapper in `~/.local/bin/claude` with a link to the new version, so `claude` then starts without the supervisor. Until a fix ships, put a wrapper in a directory that comes earlier on `PATH` than `~/.local/bin`, for example:
+Claude Code's native updater can overwrite the session-handoff wrapper in `~/.local/bin/claude` with a link to the new version, so `claude` then starts without the supervisor (`session-handoff doctor` shows the Claude launcher as changed). Apply this workaround only after that has happened, that is when `~/.local/bin/claude` is a link into `~/.local/share/claude/versions/` and no longer the wrapper. Put a wrapper in a directory that comes earlier on `PATH` than `~/.local/bin`, calling the supervisor by its full path (a plugin-only install does not put `session-handoff` on `PATH`):
 
 ```sh
 #!/bin/sh
-exec session-handoff run claude --executable "$HOME/.local/bin/claude" "$@"
+exec python3 "$HOME/.local/share/session-handoff/plugin/bin/session-handoff" run claude --executable "$HOME/.local/bin/claude" "$@"
 ```
+
+If `~/.local/bin/claude` is still the session-handoff wrapper, do not add this: the two supervisors would chain.
