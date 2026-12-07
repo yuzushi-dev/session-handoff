@@ -16,6 +16,10 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable
 
+try:
+    from .claude_plugin import claude_config_dir, plugin_active, user_mcp_state
+except ImportError:  # Loaded as a top-level module by the onboarding fallback.
+    from claude_plugin import claude_config_dir, plugin_active, user_mcp_state
 
 CLIENTS = ("codex", "claude")
 STATE_PATH = Path(".config/session-handoff/state.json")
@@ -31,7 +35,7 @@ BUNDLE_ENTRIES = (
     "hooks",
     "types",
     "docs/telemetry.md",
-    "docs/CHANGELOG-0.7.6.md",
+    "docs/CHANGELOG-0.7.7.md",
     "docs/compatibility.md",
     "docs/compatibility-openai-mcp-apps.md",
     "requirements-codex-app-server.txt",
@@ -46,6 +50,27 @@ BUNDLE_ENTRIES = (
     "SECURITY.md",
     "TERMS.md",
 )
+CODEX_REQUIRED_ENTRIES = BUNDLE_ENTRIES
+CLAUDE_REQUIRED_ENTRIES = (
+    ".claude-plugin",
+    ".mcp.json",
+    "package.json",
+    "README.md",
+    "hooks",
+    "types",
+    "bin",
+    "commands",
+    "server",
+    "skills",
+    "LICENSE",
+)
+CLAUDE_LAUNCHER_ONLY_REQUIRED_ENTRIES = (
+    ".claude-plugin",
+    "package.json",
+    "bin",
+    "server",
+    "LICENSE",
+)
 EXTERNAL_LAUNCHER_DIRS = (Path("/usr/bin"), Path("/usr/local/bin"))
 
 
@@ -54,8 +79,9 @@ class SetupError(ValueError):
 
 
 def _skill_path(home: Path, client: str) -> Path:
-    parent = ".codex" if client == "codex" else ".claude"
-    return home / parent / "skills/session-handoff/SKILL.md"
+    if client == "claude":
+        return claude_config_dir(home) / "skills/session-handoff/SKILL.md"
+    return home / ".codex/skills/session-handoff/SKILL.md"
 
 
 def _validate_clients(clients: list[str]) -> list[str]:
@@ -82,7 +108,24 @@ def setup_plan(
         "skills": {client: str(_skill_path(home, client)) for client in selected},
         "launchers": {client: str(paths[client]) for client in selected},
         "clients": selected,
+        "launcher_only": _plugin_clients(home, selected),
     }
+
+
+def _plugin_clients(home: Path, clients: list[str]) -> list[str]:
+    """Clients whose MCP server and skill are already supplied by an installed plugin.
+
+    Only Claude has a plugin marketplace; for it setup then installs the
+    launcher alone, so the tools are not registered twice.
+    """
+    return ["claude"] if "claude" in clients and plugin_active(home) else []
+
+
+def _launcher_only_state(state: dict[str, object], state_path: Path) -> list[str]:
+    value = state.get("launcher_only", [])
+    if not isinstance(value, list) or any(client not in CLIENTS for client in value):
+        raise SetupError(f"invalid session-handoff state: {state_path}")
+    return list(value)
 
 
 def _write_text(path: Path, content: str) -> None:
@@ -249,7 +292,87 @@ def _mcp_add_command(client: str, executable: Path, server: Path) -> list[str]:
     ]
 
 
-def _stage_bundle(package_root: Path, bundle: Path) -> Path:
+def _required_bundle_entries(
+    clients: list[str],
+    launcher_only: list[str] | None = None,
+) -> tuple[str, ...]:
+    only = set(launcher_only or ())
+    required: list[str] = []
+    for client in clients:
+        if client == "codex":
+            entries = CODEX_REQUIRED_ENTRIES
+        elif client in only:
+            entries = CLAUDE_LAUNCHER_ONLY_REQUIRED_ENTRIES
+        else:
+            entries = CLAUDE_REQUIRED_ENTRIES
+        for name in entries:
+            if name not in required:
+                required.append(name)
+    return tuple(required)
+
+
+def _entry_present(root: Path, name: str) -> bool:
+    entry = root / name
+    return entry.is_dir() or entry.is_file()
+
+
+def _is_reduced_claude_payload(package_root: Path) -> bool:
+    pkg_path = package_root / "package.json"
+    if pkg_path.is_file():
+        try:
+            pkg = json.loads(pkg_path.read_text(encoding="utf-8"))
+            if isinstance(pkg, dict) and pkg.get("sessionHandoffPayload") == "claude":
+                return True
+        except (OSError, ValueError):
+            pass
+    return (
+        (package_root / ".claude-plugin").is_dir()
+        and not (package_root / ".codex-plugin").exists()
+    )
+
+
+def _stage_bundle(
+    package_root: Path,
+    bundle: Path,
+    *,
+    clients: list[str] | None = None,
+    launcher_only: list[str] | None = None,
+    managed_clients: list[str] | None = None,
+    managed_launcher_only: list[str] | None = None,
+) -> Path:
+    # Validate by the entries each client needs, never by file count: an npm
+    # install, a stray file or a smaller release with every required entry is fine.
+    hint = (
+        "; run `npx session-handoff@latest setup` from the full package"
+        if _is_reduced_claude_payload(package_root)
+        else ""
+    )
+    if clients is not None:
+        required = _required_bundle_entries(clients, launcher_only)
+        missing = [name for name in required if not _entry_present(package_root, name)]
+        if missing:
+            raise SetupError(
+                f"package at {package_root} is missing required files "
+                f"({', '.join(missing)}){hint}"
+            )
+    if managed_clients:
+        # Never replace a bundle that serves a managed client with a source that
+        # lacks its entries; with no bundle on disk the source must carry them all.
+        bundle_present = bundle.is_dir()
+        managed_required = _required_bundle_entries(managed_clients, managed_launcher_only)
+        missing_managed = [
+            name
+            for name in managed_required
+            if (not bundle_present or _entry_present(bundle, name))
+            and not _entry_present(package_root, name)
+        ]
+        if missing_managed:
+            managed_label = ", ".join(managed_clients)
+            raise SetupError(
+                f"refusing to replace existing bundle for managed client(s) ({managed_label}): "
+                f"package at {package_root} is missing required files "
+                f"({', '.join(missing_managed)}){hint}"
+            )
     bundle.parent.mkdir(parents=True, exist_ok=True)
     app_root = bundle.parent.lstat()
     if not stat.S_ISDIR(app_root.st_mode) or stat.S_ISLNK(app_root.st_mode) or app_root.st_uid != os.geteuid():
@@ -353,12 +476,15 @@ def install_setup(
         if not isinstance(managed, list) or any(client not in CLIENTS for client in managed):
             raise SetupError(f"invalid session-handoff state: {state_path}")
         managed = list(dict.fromkeys(managed))
+        previous_launcher_only = _launcher_only_state(state, state_path)
         all_clients = list(dict.fromkeys([*managed, *selected]))
         new_clients = [client for client in all_clients if client not in managed]
+        plugin_clients = _plugin_clients(home, all_clients)
+        need_skill = any(client not in plugin_clients for client in all_clients)
         skill_source = package_root / "skills/session-handoff/SKILL.md"
-        if not skill_source.is_file():
+        if need_skill and not skill_source.is_file():
             raise SetupError(f"plugin skill not found: {skill_source}")
-        skill_content = skill_source.read_text(encoding="utf-8")
+        skill_content = skill_source.read_text(encoding="utf-8") if skill_source.is_file() else ""
         skill_hashes = state.get("skill_hashes", {})
         if not isinstance(skill_hashes, dict):
             raise SetupError(f"invalid session-handoff state: {state_path}")
@@ -381,7 +507,8 @@ def install_setup(
         for client in all_clients:
             skill = Path(plan["skills"][client])
             if (
-                skill.exists()
+                client not in plugin_clients
+                and skill.exists()
                 and skill.read_text(encoding="utf-8") != skill_content
                 and not (client in managed and skill_hashes.get(client) == _digest(skill.read_text(encoding="utf-8")))
             ):
@@ -396,7 +523,18 @@ def install_setup(
             if not launcher.parent.exists() or not os.access(launcher.parent, os.W_OK):
                 raise SetupError(f"launcher directory is not writable: {launcher.parent}")
 
-        staging: Path | None = _stage_bundle(package_root, bundle)
+        staging: Path | None = _stage_bundle(
+            package_root,
+            bundle,
+            clients=selected,
+            launcher_only=[client for client in plugin_clients if client in selected],
+            managed_clients=managed,
+            managed_launcher_only=[
+                client
+                for client in dict.fromkeys([*previous_launcher_only, *plugin_clients])
+                if client in managed
+            ],
+        )
         old_bundle: Path | None = None
         skill_changes: list[tuple[Path, tuple[str, bytes | str, int] | None]] = []
         launcher_changes: list[tuple[Path, Path | None, tuple[str, bytes | str, int] | None]] = []
@@ -413,6 +551,12 @@ def install_setup(
             for client in all_clients:
                 skill = Path(plan["skills"][client])
                 snapshot = _capture(skill)
+                if client in plugin_clients:
+                    # The plugin ships the skill: drop only our own earlier copy.
+                    if skill.is_file() and skill_hashes.get(client) == _digest(skill.read_text(encoding="utf-8")):
+                        skill_changes.append((skill, snapshot))
+                        _remove(skill)
+                    continue
                 if snapshot is not None and skill.read_text(encoding="utf-8") == skill_content:
                     continue
                 skill_changes.append((skill, snapshot))
@@ -420,7 +564,19 @@ def install_setup(
 
             for client in all_clients:
                 executable = targets[client] if client in managed else launchers[client]
-                if client in managed:
+                registered_before = client in managed and client not in previous_launcher_only
+                if client in plugin_clients:
+                    # The plugin ships the MCP server: remove only our own earlier
+                    # user entry, matched by resolved server path; never when unknown.
+                    if registered_before and user_mcp_state(home, server) == "ours":
+                        try:
+                            runner(_mcp_command(client, executable, "remove"))
+                        except (OSError, subprocess.CalledProcessError):
+                            pass
+                        else:
+                            removed_registrations.append((client, executable))
+                    continue
+                if registered_before:
                     runner(_mcp_command(client, executable, "remove"))
                     removed_registrations.append((client, executable))
                 runner(_mcp_add_command(client, executable, server))
@@ -462,7 +618,12 @@ def install_setup(
                 "backups": {client: str(backups[client]) for client in all_clients},
                 "launchers": {client: str(launchers[client]) for client in all_clients},
                 "targets": {client: str(targets[client]) for client in all_clients},
-                "skill_hashes": {client: _digest(skill_content) for client in all_clients},
+                "skill_hashes": {
+                    client: _digest(skill_content)
+                    for client in all_clients
+                    if client not in plugin_clients
+                },
+                "launcher_only": list(plugin_clients),
             }
             for key in ("installation_id", "lifecycle_registration_day_utc", "lifecycle_registered", "status_observed_day_utc", "status_observed_version"):
                 if key in state:
@@ -529,6 +690,7 @@ def restore_setup(
             or not isinstance(skill_hashes, dict)
         ):
             raise SetupError(f"invalid session-handoff state: {state_path}")
+        launcher_only = _launcher_only_state(state, state_path)
         selected = list(managed_clients) if clients is None else _validate_clients(clients)
         unmanaged = [client for client in selected if client not in managed_clients]
         if unmanaged:
@@ -546,6 +708,8 @@ def restore_setup(
             restore_plan.append((client, launcher, backup, target))
 
         for client, launcher, backup, target in restore_plan:
+            if client in launcher_only:
+                continue  # the plugin owns the MCP server; setup never registered one
             try:
                 runner(_mcp_command(client, target if target.exists() else backup, "remove"))
             except (OSError, subprocess.CalledProcessError):
@@ -570,6 +734,7 @@ def restore_setup(
                     for client in remaining
                     if isinstance(mapping, dict) and client in mapping
                 }
+            state["launcher_only"] = [client for client in launcher_only if client in remaining]
             _write_json(state_path, state)
         else:
             bundle = Path(os.path.abspath(home / BUNDLE_PATH))
@@ -665,9 +830,16 @@ def render_plan(plan: dict[str, object]) -> str:
     lines = ["Session Handoff setup", "", "Changes:" ]
     lines.append(f"- persistent plugin: {plan['bundle']}")
     for client in plan["clients"]:
-        lines.append(f"- {client} skill: {plan['skills'][client]}")
+        if client not in plan.get("launcher_only", []):
+            lines.append(f"- {client} skill: {plan['skills'][client]}")
         lines.append(f"- {client} managed launcher: {plan['launchers'][client]}")
-    lines.append("- user-scoped MCP server: session-handoff")
+    if plan.get("launcher_only"):
+        lines.append(
+            "- Claude plugin session-handoff detected: only the launcher is installed "
+            "(no user MCP server, no user skill; any earlier copy made by setup is removed)"
+        )
+    if set(plan["clients"]) - set(plan.get("launcher_only", [])):
+        lines.append("- user-scoped MCP server: session-handoff")
     lines.append("")
     lines.append("Existing launchers are backed up as *.session-handoff-original.")
     return "\n".join(lines)

@@ -78,3 +78,81 @@ def test_bundled_bridge_preserves_upstream_license_notices():
         assert name in notices
     assert "Apache License" in notices
     assert "Copyright (c) 2025 Colin McDonnell" in notices
+
+
+def test_resources_list_omits_ui_resource_when_asset_is_absent(tmp_path, monkeypatch):
+    from server import handoff_mcp
+
+    monkeypatch.setattr(openai_ui, "_ASSET", tmp_path / "missing-read-only.html")
+    assert openai_ui.list_ui_resources() == {"resources": []}
+    response = handoff_mcp.handle_request(
+        {"jsonrpc": "2.0", "id": 42, "method": "resources/list", "params": {}}
+    )
+    assert response["result"] == {"resources": []}
+
+
+def _run_mcp_stdio_session(server_script: Path) -> tuple[dict, dict, dict]:
+    import json
+    import subprocess
+    import sys
+
+    requests = [
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-03-26", "clientInfo": {"name": "claude-code"}},
+        },
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+        {"jsonrpc": "2.0", "id": 3, "method": "resources/list", "params": {}},
+    ]
+    payload = "".join(json.dumps(req) + "\n" for req in requests)
+    proc = subprocess.run(
+        [sys.executable, str(server_script)],
+        input=payload,
+        text=True,
+        capture_output=True,
+        timeout=15,
+        check=True,
+    )
+    responses = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+    assert len(responses) == 3, f"expected 3 JSON-RPC responses, got {responses!r} (stderr={proc.stderr!r})"
+    return responses[0], responses[1], responses[2]
+
+
+def test_stdio_mcp_session_omits_ui_meta_and_resource_when_asset_absent(tmp_path):
+    import json
+
+    # Real stdio session against full repo (asset present).
+    init_full, tools_full, resources_full = _run_mcp_stdio_session(ROOT / "server/handoff_mcp.py")
+    assert "result" in init_full
+    full_status = next(
+        t for t in tools_full["result"]["tools"] if t["name"] == "codex_thread_status"
+    )
+    assert full_status["_meta"]["ui"]["resourceUri"] == openai_ui.UI_RESOURCE_URI
+    assert len(resources_full["result"]["resources"]) == 1
+    assert resources_full["result"]["resources"][0]["uri"] == openai_ui.UI_RESOURCE_URI
+
+    # Real stdio session against a copy of the working tree without assets/.
+    import shutil
+
+    no_asset = tmp_path / "no-asset-payload"
+    shutil.copytree(
+        ROOT / "server",
+        no_asset / "server",
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+    shutil.copy2(ROOT / "package.json", no_asset / "package.json")
+    assert not (no_asset / "assets/openai/read-only.html").exists()
+
+    init_red, tools_red, resources_red = _run_mcp_stdio_session(no_asset / "server/handoff_mcp.py")
+    assert "result" in init_red
+    red_status = next(
+        t for t in tools_red["result"]["tools"] if t["name"] == "codex_thread_status"
+    )
+    assert "_meta" not in red_status
+    serialized = json.dumps(red_status)
+    assert "resourceUri" not in serialized
+    assert "ui://" not in serialized
+    assert resources_red["result"] == {"resources": []}
+

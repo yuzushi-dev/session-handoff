@@ -16,9 +16,19 @@ from urllib.request import urlopen
 
 try:
     from . import handoff_store
+    from .claude_plugin import (
+        claude_config_dir,
+        has_user_mcp_entry,
+        plugin_active,
+    )
     from .compatibility import LIVE_CASE_REQUIREMENTS, content_hash, normalize_version
 except ImportError:  # Direct `python server/command_matrix.py` invocation.
     import handoff_store
+    from claude_plugin import (
+        claude_config_dir,
+        has_user_mcp_entry,
+        plugin_active,
+    )
     from compatibility import LIVE_CASE_REQUIREMENTS, content_hash, normalize_version
 
 
@@ -41,12 +51,23 @@ REQUIRED_LIVE_CASES = {
 
 
 def _run_ok(
-    argv: list[str], runner: Callable[..., Any], *, env: dict[str, str]
+    argv: list[str],
+    runner: Callable[..., Any],
+    *,
+    env: dict[str, str],
+    cwd: str | Path | None = None,
 ) -> bool:
+    kwargs: dict[str, Any] = {
+        "text": True,
+        "capture_output": True,
+        "check": False,
+        "timeout": 5,
+        "env": env,
+    }
+    if cwd is not None:
+        kwargs["cwd"] = str(cwd)
     try:
-        result = runner(
-            argv, text=True, capture_output=True, check=False, timeout=5, env=env
-        )
+        result = runner(argv, **kwargs)
     except (OSError, subprocess.TimeoutExpired):
         return False
     return result.returncode == 0
@@ -136,12 +157,22 @@ def _isolated_probe_environment(home: Path) -> tuple[Any, dict[str, str]]:
     try:
         probe_home = Path(temporary.name) / "home"
         probe_home.mkdir(mode=0o700)
-        for relative in (Path(".codex/config.toml"), Path(".claude.json")):
-            source = home / relative
-            if source.is_file():
-                destination = probe_home / relative
+        codex_source = home / ".codex/config.toml"
+        if codex_source.is_file():
+            destination = probe_home / ".codex/config.toml"
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(codex_source, destination)
+        custom_claude_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+        if custom_claude_dir:
+            custom_claude_json = Path(custom_claude_dir).expanduser() / ".claude.json"
+            if custom_claude_json.is_file():
+                destination = probe_home / ".claude/.claude.json"
                 destination.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(source, destination)
+                shutil.copy2(custom_claude_json, destination)
+        else:
+            claude_source = home / ".claude.json"
+            if claude_source.is_file():
+                shutil.copy2(claude_source, probe_home / ".claude.json")
         directories = {
             "XDG_CONFIG_HOME": probe_home / ".config",
             "XDG_STATE_HOME": probe_home / ".local/state",
@@ -164,6 +195,8 @@ def _isolated_probe_environment(home: Path) -> tuple[Any, dict[str, str]]:
                 "SESSION_HANDOFF_HOME": str(probe_home),
             }
         )
+        if custom_claude_dir:
+            env["CLAUDE_CONFIG_DIR"] = str(probe_home / ".claude")
         return temporary, env
     except BaseException:
         temporary.cleanup()
@@ -337,13 +370,18 @@ def probe_command_matrix(
     managed = state.get("clients") if isinstance(state.get("clients"), list) else []
     launchers = state.get("launchers") if isinstance(state.get("launchers"), dict) else {}
     targets = state.get("targets") if isinstance(state.get("targets"), dict) else {}
+    launcher_only = (
+        state.get("launcher_only") if isinstance(state.get("launcher_only"), list) else []
+    )
     clients: dict[str, dict[str, Any]] = {}
     versions: dict[str, str | None] = {}
     probe_directory, probe_env = _isolated_probe_environment(root)
     try:
         for client in CLIENTS:
-            parent = ".codex" if client == "codex" else ".claude"
-            skill_path = root / parent / "skills/session-handoff/SKILL.md"
+            if client == "claude":
+                skill_path = claude_config_dir(root) / "skills/session-handoff/SKILL.md"
+            else:
+                skill_path = root / ".codex/skills/session-handoff/SKILL.md"
             try:
                 skill = skill_path.read_text(encoding="utf-8")
             except OSError:
@@ -358,6 +396,9 @@ def probe_command_matrix(
                 )
             )
             managed_client = client in managed
+            # An installed Claude plugin supplies the skill and the MCP server.
+            plugin = client == "claude" and plugin_active(root)
+            skill_ready = skill_ready or plugin
             launcher_value = launchers.get(client)
             launcher_path = Path(launcher_value) if isinstance(launcher_value, str) else None
             try:
@@ -373,7 +414,18 @@ def probe_command_matrix(
             mcp_args = [str(target), "mcp", "get", "session-handoff"]
             if client == "codex":
                 mcp_args.append("--json")
-            mcp_ready = target_ready and _run_ok(mcp_args, runner, env=probe_env)
+            if plugin:
+                # Read user-level mcpServers directly from <config dir>/.claude.json
+                # so a project .mcp.json never triggers a false duplicate warning.
+                user_mcp_present = has_user_mcp_entry(root)
+                mcp_ready = True
+                duplicate_mcp = user_mcp_present
+            else:
+                user_mcp_present = target_ready and _run_ok(
+                    mcp_args, runner, env=probe_env, cwd=probe_env["HOME"]
+                )
+                mcp_ready = user_mcp_present
+                duplicate_mcp = False
             version_ready, version, version_output = (
                 _probe_version([str(target), "--version"], runner, env=probe_env)
                 if target_ready
@@ -390,18 +442,29 @@ def probe_command_matrix(
                 launcher_status = "managed"
             else:
                 launcher_status = "changed"
+            notes: list[str] = []
+            if client == "claude" and client in launcher_only:
+                notes.append(
+                    "user-scope MCP and skill were omitted or removed because the Claude "
+                    "plugin is active; project or local settings that disable the plugin "
+                    "cannot be detected at setup time"
+                )
             status = {
                 "managed": managed_client,
                 "skill": skill_ready,
                 "launcher": launcher_ready,
                 "mcp": mcp_ready,
+                "duplicate_mcp": duplicate_mcp,
                 "executable": version_ready,
                 "version": version,
                 "version_output": version_output,
                 "installation_type": _installation_type(target) if target_ready else "unknown",
                 "executable_origin": "managed_target" if managed_client else "path" if target_ready else "unknown",
                 "launcher_status": launcher_status,
+                "plugin": plugin,
             }
+            if notes:
+                status["notes"] = notes
             status["ready"] = all(
                 status[key] for key in ("managed", "skill", "launcher", "mcp", "executable")
             )
@@ -521,6 +584,12 @@ def render_human(result: dict[str, Any]) -> str:
             f"version={status['version'] or 'unknown'}; launcher={status['launcher_status']}; "
             f"certification={status['certification']}"
         )
+        if status.get("duplicate_mcp"):
+            lines.append(
+                "  warning: duplicate user-scope MCP entry 'session-handoff' found alongside the active Claude plugin"
+            )
+        for note in status.get("notes", []):
+            lines.append(f"  note: {note}")
     certification = result["certification"]
     capabilities = certification["capabilities"]
     lines.append(

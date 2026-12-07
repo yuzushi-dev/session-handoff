@@ -20,10 +20,14 @@ def _resource_meta() -> dict[str, Any]:
 
 def ui_tool_meta() -> dict[str, Any]:
     """Tool metadata: the model invokes the tool and the App only displays it."""
+    if not _ASSET.is_file():
+        return {}
     return {"ui": {"resourceUri": UI_RESOURCE_URI, "visibility": ["model"]}}
 
 
 def list_ui_resources() -> dict[str, Any]:
+    if not _ASSET.is_file():
+        return {"resources": []}
     return {
         "resources": [{
             "uri": UI_RESOURCE_URI,

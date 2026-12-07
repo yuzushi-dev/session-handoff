@@ -996,7 +996,7 @@ TOOLS = [
             },
         },
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
-        "_meta": ui_tool_meta(),
+        **({"_meta": meta} if (meta := ui_tool_meta()) else {}),
     },
     {
         "name": "handoff_setup",
@@ -1190,6 +1190,20 @@ def _call_tool(params: dict[str, Any]) -> dict[str, Any]:
         return _error(str(exc))
 
 
+def _tools_for_list() -> list[dict[str, Any]]:
+    meta = ui_tool_meta()
+    listed: list[dict[str, Any]] = []
+    for tool in TOOLS:
+        if tool["name"] == "codex_thread_status":
+            entry = {key: value for key, value in tool.items() if key != "_meta"}
+            if meta:
+                entry["_meta"] = meta
+            listed.append(entry)
+        else:
+            listed.append(tool)
+    return listed
+
+
 def handle_request(request: dict[str, Any]) -> dict[str, Any] | None:
     global _mcp_client
     method = request.get("method")
@@ -1228,7 +1242,7 @@ def handle_request(request: dict[str, Any]) -> dict[str, Any] | None:
     if method == "ping":
         return {"jsonrpc": "2.0", "id": request_id, "result": {}}
     if method == "tools/list":
-        return {"jsonrpc": "2.0", "id": request_id, "result": {"tools": TOOLS}}
+        return {"jsonrpc": "2.0", "id": request_id, "result": {"tools": _tools_for_list()}}
     if method == "resources/list":
         return {
             "jsonrpc": "2.0",
