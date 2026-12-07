@@ -441,7 +441,10 @@ def test_onboarding_from_the_slim_codex_plugin_cache_installs_launcher_only(tmp_
     real.write_text(f"#!/bin/sh\necho \"$@\" >> {shlex.quote(str(log))}\necho 'codex-cli 0.173.0'\n")
     env = {
         "HOME": str(home), "SESSION_HANDOFF_HOME": str(home), "PATH": str(bindir),
-        "PYTHONDONTWRITEBYTECODE": "1", "CODEX_THREAD_ID": "thread-1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        # Codex hooks do not export CODEX_THREAD_ID, and a Codex started from a Claude
+        # Code shell inherits this one: the payload, not the environment, names the host.
+        "CLAUDE_CODE_SESSION_ID": "inherited-from-a-claude-shell",
     }
     code = (
         "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]);"
@@ -524,6 +527,17 @@ def test_installation_commands_leave_out_clients_that_are_installed_or_installin
     monkeypatch.delenv("CODEX_THREAD_ID")
     (home / STATE_PATH).write_text(json.dumps({"clients": ["codex"]}))
     assert set(onboarding.installation_commands(PACKAGE, home)["setup_commands"]) == {"claude"}
+
+
+def test_a_reduced_payload_names_its_own_host(reduced_codex, reduced_claude, monkeypatch):
+    monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+    assert onboarding._detect_client() is None
+    assert onboarding._detect_client(reduced_codex) == "codex"
+    assert onboarding._detect_client(reduced_claude) == "claude"
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "s")
+    assert onboarding._detect_client(reduced_codex) == "codex"
+    assert onboarding._detect_client(PACKAGE) == "claude"  # a full package still reads the environment
 
 
 def test_a_reduced_payload_points_at_npx_only_for_the_client_it_cannot_set_up(tmp_path, reduced_codex, monkeypatch):

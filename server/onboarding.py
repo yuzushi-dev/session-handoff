@@ -31,7 +31,7 @@ def _managed_clients(home: Path) -> set[str]:
     return {client for client in clients if isinstance(client, str)} if isinstance(clients, list) else set()
 
 
-def _install_in_progress(home: Path) -> str | None:
+def _install_in_progress(home: Path, plugin_root: Path | None = None) -> str | None:
     """The detected client while its automatic setup may still be running.
 
     The first-session notice claims ``launcher-notice-v1`` before spawning setup and
@@ -39,7 +39,7 @@ def _install_in_progress(home: Path) -> str | None:
     """
     if (home / setup.STATE_PATH).is_file() or not (home / ".config/session-handoff/launcher-notice-v1").exists():
         return None
-    return _detect_client()
+    return _detect_client(plugin_root)
 
 
 def _setup_command(plugin_root: Path, home: Path, client: str) -> str:
@@ -68,7 +68,7 @@ def installation_commands(
     cli = str(plugin_root / "bin/session-handoff")
     done = _managed_clients(home)
     if skip_in_progress:
-        pending = _install_in_progress(home)
+        pending = _install_in_progress(home, plugin_root)
         if pending:
             done.add(pending)
     return {
@@ -93,7 +93,14 @@ def installation_commands(
     }
 
 
-def _detect_client() -> str | None:
+def _detect_client(plugin_root: Path | None = None) -> str | None:
+    if plugin_root is not None:
+        # A reduced plugin payload belongs to exactly one host, whatever the environment
+        # says: Codex hooks do not export CODEX_THREAD_ID, and a Codex started from a
+        # Claude Code shell inherits CLAUDE_CODE_SESSION_ID.
+        reduced = setup._reduced_payload(plugin_root)
+        if reduced in SESSION_ID_NAMES:
+            return reduced
     detected = [client for client, var in SESSION_ID_NAMES.items() if os.environ.get(var)]
     if len(detected) != 1:
         return None  # absent or ambiguous (both host env vars set): don't guess
@@ -161,7 +168,7 @@ def launcher_notice(plugin_root: Path) -> str | None:
             os.close(directory_fd)
 
     commands = installation_commands(plugin_root, home, skip_in_progress=False)
-    client = _detect_client()
+    client = _detect_client(plugin_root)
     if client is not None and shutil.which(client) is None:
         client = None  # detected via env, but not runnable here: don't spawn a doomed install
     if client is None:
