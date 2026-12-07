@@ -1,5 +1,6 @@
 """Launcher setup guidance and automatic first-session install for marketplace installs."""
 
+import json
 import os
 import shutil
 import subprocess
@@ -16,12 +17,65 @@ except ImportError:  # direct MCP server execution
     from command_matrix import SESSION_ID_NAMES
 
 
-def installation_commands(plugin_root: Path) -> dict:
+def _home() -> Path:
+    selected = os.environ.get("SESSION_HANDOFF_HOME")
+    return (Path(selected).expanduser() if selected is not None else Path.home()).resolve()
+
+
+def _managed_clients(home: Path) -> set[str]:
+    try:
+        state = json.loads((home / setup.STATE_PATH).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    clients = state.get("clients") if isinstance(state, dict) else None
+    return {client for client in clients if isinstance(client, str)} if isinstance(clients, list) else set()
+
+
+def _install_in_progress(home: Path) -> str | None:
+    """The detected client while its automatic setup may still be running.
+
+    The first-session notice claims ``launcher-notice-v1`` before spawning setup and
+    removes it again if setup fails; ``state.json`` appears once setup succeeds.
+    """
+    if (home / setup.STATE_PATH).is_file() or not (home / ".config/session-handoff/launcher-notice-v1").exists():
+        return None
+    return _detect_client()
+
+
+def _setup_command(plugin_root: Path, home: Path, client: str) -> str:
+    """The command that sets up ``client`` from this plugin root, or the npm one.
+
+    A reduced plugin payload (see scripts/build_*_payload.py) can only set up the
+    client whose plugin it is, launcher-only; any other client needs the full package.
+    """
+    if setup._reduced_payload(plugin_root):
+        launcher_only = [client] if setup._plugin_active(client, home) else []
+        required = setup._required_bundle_entries([client], launcher_only)
+        if not all(setup._entry_present(plugin_root, name) for name in required):
+            return f"npx session-handoff@latest setup --client {client}"
+    return shlex.join(["python3", str(plugin_root / "bin/session-handoff"), "setup", "--client", client])
+
+
+def installation_commands(
+    plugin_root: Path, home: Path | None = None, *, skip_in_progress: bool = True
+) -> dict:
+    """Setup commands for the clients that still need them.
+
+    A client whose launcher setup already installed (``state.json``) or is installing
+    right now is left out, so nothing suggests a second setup (or npx) for it.
+    """
+    home = home or _home()
     cli = str(plugin_root / "bin/session-handoff")
+    done = _managed_clients(home)
+    if skip_in_progress:
+        pending = _install_in_progress(home)
+        if pending:
+            done.add(pending)
     return {
         "setup_commands": {
-            client: shlex.join(["python3", cli, "setup", "--client", client])
+            client: _setup_command(plugin_root, home, client)
             for client in ("claude", "codex")
+            if client not in done
         },
         "uninstall_command": shlex.join(["python3", cli, "uninstall"]),
         "telemetry_commands": {
@@ -32,7 +86,8 @@ def installation_commands(plugin_root: Path) -> dict:
             "Show these commands to the user. Telemetry is a separate optional choice; never "
             "choose consent for them. A first session normally installs automatic switching for "
             "the detected client on its own; these setup commands are for the other client, or "
-            "for a client the hook could not detect. After setup, restart the terminal and "
+            "for a client the hook could not detect, and a client whose launcher is already "
+            "installed or being installed is not listed. After setup, restart the terminal and "
             "launch claude or codex from it. Desktop app and IDE sessions are not supervised."
         ),
     }
@@ -85,8 +140,7 @@ def _spawn_detached_setup(plugin_root: Path, client: str) -> None:
 def launcher_notice(plugin_root: Path) -> str | None:
     if os.environ.get("SESSION_HANDOFF_CONTROL"):
         return None
-    selected = os.environ.get("SESSION_HANDOFF_HOME")
-    home = (Path(selected).expanduser() if selected is not None else Path.home()).resolve()
+    home = _home()
     if (home / setup.STATE_PATH).is_file():
         return None  # setup already ran for this install; respect what's already configured
     directory_fd = None
@@ -106,7 +160,7 @@ def launcher_notice(plugin_root: Path) -> str | None:
         if directory_fd is not None:
             os.close(directory_fd)
 
-    commands = installation_commands(plugin_root)
+    commands = installation_commands(plugin_root, home, skip_in_progress=False)
     client = _detect_client()
     if client is not None and shutil.which(client) is None:
         client = None  # detected via env, but not runnable here: don't spawn a doomed install

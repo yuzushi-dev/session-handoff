@@ -28,13 +28,12 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
 
 
 
-@dataclass(frozen=True)
-class Target:
+class Target(NamedTuple):
     """What differs between the client payloads."""
 
     name: str  # also the ``sessionHandoffPayload`` marker and the tag prefix
