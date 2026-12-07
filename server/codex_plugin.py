@@ -61,6 +61,7 @@ _SEMVER_DIR = re.compile(
     r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
     r"(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$"
 )
+_VERSION_DIR = re.compile(r"^[A-Za-z0-9.+_-]+$")
 _ESCAPES = {"b": "\b", "t": "\t", "n": "\n", "f": "\f", "r": "\r", '"': '"', "\\": "\\"}
 
 
@@ -369,6 +370,11 @@ def _compare_version_names(a: str, b: str) -> int:
     return 0
 
 
+def _is_valid_version_name(name: str) -> bool:
+    """Match Codex 0.173's plugin version name check (ASCII letters/digits and `.`, `+`, `_`, `-`)."""
+    return bool(name) and name not in {".", ".."} and _VERSION_DIR.match(name) is not None
+
+
 def _cached_plugin_server(home: Path | None, marketplace: str) -> Path | None:
     if not marketplace or marketplace in {".", ".."} or "/" in marketplace or "\\" in marketplace:
         return None
@@ -389,7 +395,7 @@ def _cached_plugin_server(home: Path | None, marketplace: str) -> Path | None:
         return None
     versions: list[Path] = []
     for entry in entries:
-        if entry.is_symlink() or not entry.is_dir():
+        if entry.is_symlink() or not entry.is_dir() or not _is_valid_version_name(entry.name):
             continue
         server = entry / "server/handoff_mcp.py"
         try:
@@ -666,6 +672,49 @@ class _TomlTransportScanner:
         return False
 
 
+    def has_plugin_table(self) -> bool:
+        while self.pos < self.length:
+            self._skip_blank()
+            if self.pos >= self.length:
+                return False
+            ch = self._peek()
+            if ch == "[":
+                is_array = self.text.startswith("[[", self.pos)
+                self.pos += 2 if is_array else 1
+                path = self._read_key_path()
+                closing = "]]" if is_array else "]"
+                if (
+                    not is_array
+                    and path
+                    and self.text.startswith(closing, self.pos)
+                    and len(path) == 2
+                    and path[0] == "plugins"
+                    and path[1].startswith(f"{PLUGIN_NAME}@")
+                    and len(path[1]) > len(PLUGIN_NAME) + 1
+                ):
+                    return True
+                self._skip_to_next_line()
+                continue
+            key_path = self._read_key_path()
+            if not key_path:
+                self._skip_to_next_line()
+                continue
+            self._skip_inline()
+            if self._peek() != "=":
+                self._skip_to_next_line()
+                continue
+            self.pos += 1
+            self._skip_inline()
+            self._skip_value()
+            self._skip_inline()
+            self._skip_comment()
+            if self._peek() == "\r":
+                self.pos += 1
+            if self._peek() == "\n":
+                self.pos += 1
+        return False
+
+
 def text_has_user_mcp_transport(text: str) -> bool:
     """Textual fallback for ``[mcp_servers.session-handoff]`` with ``command`` or ``url``."""
     return _TomlTransportScanner(text).has_transport()
@@ -678,6 +727,20 @@ def config_text_has_user_mcp_transport(home: Path | None) -> bool:
     except (OSError, UnicodeDecodeError):
         return False
     return text_has_user_mcp_transport(text)
+
+
+def text_has_plugin_table(text: str) -> bool:
+    """Textual fallback for a ``[plugins."session-handoff@<marketplace>"]`` table header."""
+    return _TomlTransportScanner(text).has_plugin_table()
+
+
+def config_text_has_plugin_table(home: Path | None) -> bool:
+    """True when ``config.toml`` textually defines a ``[plugins."session-handoff@..."]`` table."""
+    try:
+        text = _config_path(home).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+    return text_has_plugin_table(text)
 
 
 def _is_session_handoff_checkout(root: Path) -> bool:

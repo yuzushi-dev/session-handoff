@@ -247,6 +247,28 @@ def test_launcher_only_codex_gets_its_mcp_back_when_the_plugin_is_disabled(tmp_p
     assert state_of(home)["launcher_only"] == []
 
 
+def test_setup_preflight_fails_before_runner_when_managed_launcher_and_target_are_missing(tmp_path):
+    """A: missing managed launcher and target must fail in preflight with zero runner calls."""
+    home, launcher = _codex_home(tmp_path)
+    _install(home, launcher, Runner())
+    # Simulate an upstream binary upgrade so target != backup (.session-handoff-active vs -original).
+    _stub(launcher, "codex-cli 0.174.0")
+    _install(home, launcher, Runner())
+    state = state_of(home)
+    target = Path(state["targets"]["codex"])
+    backup = Path(state["backups"]["codex"])
+    assert target != backup and target.is_file() and backup.is_file()
+
+    launcher.unlink()
+    target.unlink()
+    runner = Runner()
+
+    with pytest.raises(SetupError, match="managed launcher is missing"):
+        _install(home, launcher, runner)
+
+    assert runner.calls == []
+
+
 def _enable_claude_plugin(home: Path, enabled: bool = True) -> Path:
     root = home / ".claude/plugins/cache/yuzushi/session-handoff/0.7.8"
     (root / "server").mkdir(parents=True, exist_ok=True)
@@ -1150,6 +1172,56 @@ def test_codex_unreadable_toml_1_1_config_uses_textual_transport_check(tmp_path,
     (home3 / ".codex/config.toml").mkdir(parents=True)
     monkeypatch.setenv("SESSION_HANDOFF_HOME", str(home3))
     assert _with_control_path("codex", sample, control) == sample
+
+
+def test_codex_unreadable_toml_1_1_with_plugin_table_warns_switching_is_off(tmp_path, monkeypatch, capsys):
+    """B: unreadable config.toml containing [plugins."session-handoff@..."] must keep argv
+    unchanged and emit an explicit stderr warning that supervised session switching is off."""
+    from server.session_switch import _with_control_path
+
+    control = tmp_path / "control.sock"
+    sample = ["plugin", "list"]
+
+    # TOML 1.1 with plugin table and no user MCP transport -> unchanged argv + explicit stderr warning.
+    home1 = tmp_path / "toml11-plugin-only"
+    enable_plugin(home1)
+    write_config(
+        home1,
+        '[plugins."session-handoff@yuzushi"]\nenabled = true\n'
+        '[mcp_servers.other]\ncommand = "foo"\nenv = {\n  A = "1",\n}\n',
+    )
+    monkeypatch.setenv("SESSION_HANDOFF_HOME", str(home1))
+    capsys.readouterr()
+    assert _with_control_path("codex", sample, control) == sample
+    err = capsys.readouterr().err
+    assert "supervised session switching is off" in err
+    assert "tomllib" in err
+    assert str(home1 / ".codex/config.toml") in err
+
+    # TOML 1.1 with plugin table AND user MCP transport -> env-only override, no switching-off warning.
+    home2 = tmp_path / "toml11-plugin-and-user"
+    write_config(
+        home2,
+        'esc = "\\e[0m"\n'
+        '[plugins."session-handoff@yuzushi"]\nenabled = true\n'
+        '[mcp_servers.session-handoff]\ncommand = "python3"\nargs = ["/some/server/handoff_mcp.py"]\n',
+    )
+    monkeypatch.setenv("SESSION_HANDOFF_HOME", str(home2))
+    capsys.readouterr()
+    assert _with_control_path("codex", sample, control) == _main_with_control_path("codex", sample, control)
+    assert "supervised session switching is off" not in capsys.readouterr().err
+
+    # TOML 1.1 without plugin table (only commented out) -> unchanged argv, no switching-off warning.
+    home3 = tmp_path / "toml11-no-plugin"
+    write_config(
+        home3,
+        '# [plugins."session-handoff@yuzushi"]\n'
+        '[mcp_servers.other]\nenv = {\n  A = "1",\n}\n',
+    )
+    monkeypatch.setenv("SESSION_HANDOFF_HOME", str(home3))
+    capsys.readouterr()
+    assert _with_control_path("codex", sample, control) == sample
+    assert "supervised session switching is off" not in capsys.readouterr().err
 
 
 def test_codex_transport_args_use_utf8_not_surrogate_pairs_for_non_bmp_paths(tmp_path, monkeypatch):

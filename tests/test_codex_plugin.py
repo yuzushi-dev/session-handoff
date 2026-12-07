@@ -13,6 +13,7 @@ from server.codex_plugin import (
     has_user_mcp_entry,
     plugin_active,
     read_config,
+    text_has_plugin_table,
     text_has_user_mcp_transport,
     user_mcp_entry,
     user_mcp_state,
@@ -371,6 +372,60 @@ def test_active_plugin_server_follows_codex_marketplace_version_and_symlink_rule
     (base8 / "9.9.9").symlink_to(outside)
     assert active_plugin_server(h8) is None
     assert plugin_active(h8) is False
+
+
+def test_active_plugin_server_ignores_version_symlink_pointing_inside_cache(tmp_path):
+    """A: a version directory that is a symlink pointing inside the cache must be ignored."""
+    home = tmp_path / "in_cache_symlink"
+    write_config(home, '[plugins."session-handoff@mp"]\nenabled = true\n')
+    v78 = cache_plugin(home, marketplace="mp", version="0.7.8")
+    base = home / ".codex/plugins/cache/mp/session-handoff"
+    (base / "9.9.9").symlink_to(v78)
+    (base / "local").symlink_to(v78)
+    assert active_plugin_server(home) == v78 / "server/handoff_mcp.py"
+
+    # When the only entry under this marketplace is an in-cache symlink, plugin is inactive.
+    home2 = tmp_path / "in_cache_symlink_only"
+    write_config(home2, '[plugins."session-handoff@mp"]\nenabled = true\n')
+    other_cached = cache_plugin(home2, marketplace="other", version="0.7.8")
+    base2 = home2 / ".codex/plugins/cache/mp/session-handoff"
+    base2.mkdir(parents=True)
+    (base2 / "0.7.8").symlink_to(other_cached)
+    assert active_plugin_server(home2) is None
+    assert plugin_active(home2) is False
+
+
+def test_active_plugin_server_ignores_invalid_codex_version_directory_names(tmp_path):
+    """D: ignore version directory names Codex 0.173 rejects (only ASCII alnum and . + _ -)."""
+    home = tmp_path / "invalid_names"
+    write_config(home, '[plugins."session-handoff@mp"]\nenabled = true\n')
+    v78 = cache_plugin(home, marketplace="mp", version="0.7.8")
+    for bad in ("0.7.9 copy", "0.7.9\u00e9", "0.7.9@1", "0.7.9~1", "z bad"):
+        cache_plugin(home, marketplace="mp", version=bad)
+    assert active_plugin_server(home) == v78 / "server/handoff_mcp.py"
+
+    # Valid Codex version characters (ASCII letters, digits, '.', '+', '_', '-') are accepted.
+    valid = cache_plugin(home, marketplace="mp", version="0.7.9+build_1-rc.2")
+    assert active_plugin_server(home) == valid / "server/handoff_mcp.py"
+
+    # When only an invalid version directory name exists, plugin is inactive.
+    home2 = tmp_path / "invalid_only"
+    write_config(home2, '[plugins."session-handoff@mp"]\nenabled = true\n')
+    cache_plugin(home2, marketplace="mp", version="0.7.9 copy")
+    assert active_plugin_server(home2) is None
+    assert plugin_active(home2) is False
+
+
+def test_text_has_plugin_table_detects_plugin_headers_and_ignores_false_positives():
+    assert text_has_plugin_table('[plugins."session-handoff@yuzushi"]\nenabled = true\n') is True
+    assert text_has_plugin_table("[plugins.'session-handoff@mp']\n") is True
+    assert text_has_plugin_table(
+        '[mcp_servers.other]\nenv = {\n  A = "1",\n}\n[ plugins . "session-handoff@yuzushi" ]\n'
+    ) is True
+    assert text_has_plugin_table('[plugins."other@yuzushi"]\nenabled = true\n') is False
+    assert text_has_plugin_table('# [plugins."session-handoff@yuzushi"]\n') is False
+    assert text_has_plugin_table('desc = """\n[plugins."session-handoff@yuzushi"]\n"""\n') is False
+    assert text_has_plugin_table('[plugins."session-handoff@"]\n') is False
 
 
 def test_text_has_user_mcp_transport_handles_toml_1_1_and_ignores_false_positives():
