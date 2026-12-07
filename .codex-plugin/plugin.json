@@ -1,6 +1,6 @@
 {
   "name": "session-handoff",
-  "version": "0.7.7",
+  "version": "0.7.8",
   "description": "Create handoffs and migrate sessions between Claude Code and Codex.",
   "homepage": "https://github.com/yuzushi-dev/session-handoff",
   "repository": "https://github.com/yuzushi-dev/session-handoff",
@@ -36,9 +36,6 @@
     "termsOfServiceURL": "https://github.com/yuzushi-dev/session-handoff/blob/main/TERMS.md",
     "composerIcon": "./assets/session-handoff-mark.png",
     "logo": "./assets/session-handoff-mark.png",
-    "screenshots": [
-      "./assets/screenshot-terminal.png"
-    ],
     "defaultPrompt": [
       "Create a handoff for this session."
     ]

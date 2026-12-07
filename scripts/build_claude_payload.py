@@ -8,6 +8,10 @@ the Claude plugin reads at runtime (with a reduced ``package.json`` that has no
 dependencies or scripts) and, with ``--commit-branch``, records them as one
 commit per version on a local orphan branch plus a local ``claude-v<version>``
 tag.  It never pushes.
+
+The same engine builds the Codex payload (``--target codex``, or
+``scripts/build_codex_payload.py``): orphan branch ``codex-plugin``, tag
+``codex-v<version>``.
 """
 
 from __future__ import annotations
@@ -24,7 +28,25 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
+
+
+
+@dataclass(frozen=True)
+class Target:
+    """What differs between the client payloads."""
+
+    name: str  # also the ``sessionHandoffPayload`` marker and the tag prefix
+    label: str
+    allowlist: tuple[str, ...]
+    manifest: str  # plugin manifest whose relative references must resolve in the payload
+    branch: str
+
+    @property
+    def script(self) -> str:
+        return f"scripts/build_{self.name}_payload.py"
+
 
 # Explicit allowlist, relative to the source root.  Entries containing "*" are
 # globs and must match at least one file; every other entry must exist.
@@ -46,13 +68,37 @@ ALLOWLIST = (
     "types/index.d.ts",
 )
 
+# The Codex plugin reads: its manifest (which declares the MCP server inline), the
+# skill, the lifecycle hooks and the scripts hooks.json runs (all of server/*.py
+# stays together because the modules import each other), plus the launcher that
+# setup installs.  No README, docs, tests, benchmark, UI bundle, screenshot,
+# Claude manifest, commands or Claude mod.
+CODEX_ALLOWLIST = (
+    ".codex-plugin/plugin.json",
+    "package.json",  # replaced by a reduced copy, see reduced_package_json()
+    "LICENSE",
+    "assets/session-handoff-mark.png",
+    "bin/session-handoff",
+    "hooks/hooks.json",
+    "hooks/session-start.py",
+    "hooks/user-prompt-submit.py",
+    "server/*.py",
+    "skills/session-handoff/SKILL.md",
+)
+
+CLAUDE = Target("claude", "Claude Code", ALLOWLIST, ".claude-plugin/plugin.json", "claude-plugin")
+CODEX = Target("codex", "Codex", CODEX_ALLOWLIST, ".codex-plugin/plugin.json", "codex-plugin")
+TARGETS = {target.name: target for target in (CLAUDE, CODEX)}
+
 # package.json fields read at runtime: server/version.py ("version"),
 # server/command_matrix.py ("version") and server/compatibility.py ("files").
 # "bin" and the descriptive fields stay for tooling.  No scripts, dependencies
 # or devDependencies, so Claude has nothing to install.
 PACKAGE_FIELDS = ("name", "version", "description", "license", "bin")
+# Added to the reduced package.json; server/setup.py recognizes the payload by it.
+PAYLOAD_MARKER = "sessionHandoffPayload"
 
-BRANCH_DEFAULT = "claude-plugin"
+BRANCH_DEFAULT = CLAUDE.branch
 VERSION_RE = re.compile(r"[0-9]+\.[0-9]+(?:\.[0-9]+)?(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?\Z")
 
 
@@ -106,12 +152,12 @@ def _extract_head_files(root: Path, files: list[str], destination: Path) -> None
             target.chmod(member.mode & 0o777)
 
 
-def resolve_allowlist(root: Path) -> list[str]:
+def resolve_allowlist(root: Path, target: Target = CLAUDE) -> list[str]:
     files: list[str] = []
     if _is_git_repo(root):
         tracked = _head_tracked_files(root)
         tracked_set = set(tracked)
-        for entry in ALLOWLIST:
+        for entry in target.allowlist:
             if any(ch in entry for ch in "*?["):
                 matches = sorted(name for name in tracked if _match_glob(name, entry))
                 if not matches:
@@ -123,7 +169,7 @@ def resolve_allowlist(root: Path) -> list[str]:
                 files.append(entry)
         return sorted(dict.fromkeys(files))
 
-    for entry in ALLOWLIST:
+    for entry in target.allowlist:
         if any(ch in entry for ch in "*?["):
             matches = sorted(
                 p.relative_to(root).as_posix() for p in root.glob(entry) if p.is_file()
@@ -138,11 +184,12 @@ def resolve_allowlist(root: Path) -> list[str]:
     return sorted(dict.fromkeys(files))
 
 
-def reduced_package_json(source: dict, files: list[str]) -> dict:
+def reduced_package_json(source: dict, files: list[str], target: Target = CLAUDE) -> dict:
     version = source.get("version")
     if not isinstance(version, str) or not VERSION_RE.fullmatch(version):
         raise PayloadError(f"invalid package.json version: {version!r}")
     reduced = {key: source[key] for key in PACKAGE_FIELDS if key in source}
+    reduced[PAYLOAD_MARKER] = target.name
     # compatibility.content_hash() hashes the files named here; list the payload.
     reduced["files"] = [name for name in files if name != "package.json"]
     return reduced
@@ -216,7 +263,50 @@ def check_imports(root: Path, files: list[str]) -> list[str]:
     return problems
 
 
-def build_payload(root: Path, out: Path) -> list[str]:
+_HOOK_PATH_RE = re.compile(r"\}/([A-Za-z0-9_./-]+)")
+
+
+def _manifest_references(value: object) -> list[str]:
+    if isinstance(value, str):
+        return [value[2:]] if value.startswith("./") else []
+    if isinstance(value, dict):
+        return [ref for item in value.values() for ref in _manifest_references(item)]
+    if isinstance(value, list):
+        return [ref for item in value for ref in _manifest_references(item)]
+    return []
+
+
+def check_references(root: Path, files: list[str], target: Target) -> list[str]:
+    """Return files the payload points at but does not contain.
+
+    Covers the relative paths of the plugin manifest (skills, hooks, icons, ...)
+    and the scripts run by ``hooks/hooks.json`` through ``${PLUGIN_ROOT}/...``.
+    """
+    payload = set(files)
+
+    def present(reference: str) -> bool:
+        reference = reference.rstrip("/")
+        return reference in payload or any(name.startswith(reference + "/") for name in payload)
+
+    problems: list[str] = []
+    manifest_path = root / target.manifest
+    if target.manifest in payload and manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except ValueError as exc:
+            return [f"{target.manifest}: invalid JSON: {exc}"]
+        for reference in _manifest_references(manifest):
+            if not present(reference):
+                problems.append(f"{target.manifest}: missing ./{reference}")
+    hooks_path = root / "hooks/hooks.json"
+    if "hooks/hooks.json" in payload and hooks_path.is_file():
+        for reference in _HOOK_PATH_RE.findall(hooks_path.read_text(encoding="utf-8")):
+            if not present(reference):
+                problems.append(f"hooks/hooks.json: missing {reference}")
+    return problems
+
+
+def build_payload(root: Path, out: Path, target: Target = CLAUDE) -> list[str]:
     """Copy the allowlisted tree into ``out`` (must be absent or empty).
 
     When ``root`` is a git repository, files are resolved and extracted strictly
@@ -224,7 +314,7 @@ def build_payload(root: Path, out: Path) -> list[str]:
     files can never ship.
     """
     root = root.resolve()
-    files = resolve_allowlist(root)
+    files = resolve_allowlist(root, target)
     from_git = _is_git_repo(root)
     scratch: tempfile.TemporaryDirectory[str] | None = None
     try:
@@ -240,11 +330,16 @@ def build_payload(root: Path, out: Path) -> list[str]:
                 "payload imports point to modules absent from the payload:\n  "
                 + "\n  ".join(problems)
             )
+        problems = check_references(source_tree, files, target)
+        if problems:
+            raise PayloadError(
+                "payload references files absent from the payload:\n  " + "\n  ".join(problems)
+            )
         try:
             package = json.loads((source_tree / "package.json").read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             raise PayloadError(f"cannot read package.json: {exc}") from exc
-        reduced = reduced_package_json(package, files)
+        reduced = reduced_package_json(package, files, target)
         if out.exists():
             if not out.is_dir() or any(out.iterdir()):
                 raise PayloadError(f"output directory must be empty: {out}")
@@ -275,7 +370,9 @@ def _git(root: Path, *args: str, env: dict[str, str] | None = None, check: bool 
     return result.stdout.strip() if result.returncode == 0 else ""
 
 
-def commit_branch(root: Path, payload: Path, files: list[str], branch: str, tag: str | None) -> dict[str, str]:
+def commit_branch(
+    root: Path, payload: Path, files: list[str], branch: str, tag: str | None, target: Target = CLAUDE
+) -> dict[str, str]:
     """Record the payload as a commit on a local orphan branch, with plumbing only.
 
     No checkout and no push: the working tree and HEAD of ``root`` are untouched.
@@ -291,10 +388,10 @@ def commit_branch(root: Path, payload: Path, files: list[str], branch: str, tag:
     if tracked_dirty:
         raise PayloadError("allowlisted files have uncommitted changes; commit first:\n" + tracked_dirty)
     version = json.loads((payload / "package.json").read_text(encoding="utf-8"))["version"]
-    tag = tag or f"claude-v{version}"
+    tag = tag or f"{target.name}-v{version}"
     ref = f"refs/heads/{branch}"
 
-    with tempfile.TemporaryDirectory(prefix="claude-payload-index-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="payload-index-") as tmp:
         env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp) / "index")}
         for name in files:
             path = payload / name
@@ -307,15 +404,15 @@ def commit_branch(root: Path, payload: Path, files: list[str], branch: str, tag:
     commit = parent
     if not parent or _git(root, "rev-parse", f"{parent}^{{tree}}") != tree:
         message = (
-            f"claude-plugin: session-handoff {version}\n\n"
-            f"Minimal Claude Code payload generated by scripts/build_claude_payload.py\n"
+            f"{target.name}-plugin: session-handoff {version}\n\n"
+            f"Minimal {target.label} payload generated by {target.script}\n"
             f"from source commit {source_sha}.\n"
         )
         args = ["commit-tree", tree, "-m", message]
         if parent:
             args[2:2] = ["-p", parent]
         commit = _git(root, *args)
-        _git(root, "update-ref", "-m", f"build_claude_payload {version}", ref, commit, *([parent] if parent else [""]))
+        _git(root, "update-ref", "-m", f"build_{target.name}_payload {version}", ref, commit, *([parent] if parent else [""]))
     existing = _git(root, "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}", check=False)
     if existing and existing != commit:
         raise PayloadError(f"tag {tag} already exists at {existing[:12]}, not at the payload commit {commit[:12]}")
@@ -324,14 +421,26 @@ def commit_branch(root: Path, payload: Path, files: list[str], branch: str, tag:
     return {"branch": branch, "commit": commit, "tag": tag, "source": source_sha, "tree": tree, "git_dir": str(git_dir)}
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+def main(argv: list[str] | None = None, target: Target | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description=f"Build the minimal {target.label} plugin payload from an explicit allowlist."
+        if target
+        else __doc__.splitlines()[0]
+    )
+    if target is None:
+        parser.add_argument("--target", choices=sorted(TARGETS), default=CLAUDE.name,
+                            help="Client payload to build (default claude).")
     parser.add_argument("--source", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--out", type=Path, help="Empty or absent directory to build the payload in.")
-    parser.add_argument("--commit-branch", nargs="?", const=BRANCH_DEFAULT, metavar="BRANCH",
-                        help=f"Also commit the payload to a local orphan branch (default {BRANCH_DEFAULT}).")
-    parser.add_argument("--tag", metavar="TAG", help="Local tag for the commit (default claude-v<version>).")
+    parser.add_argument("--commit-branch", nargs="?", const="", metavar="BRANCH",
+                        help="Also commit the payload to a local orphan branch "
+                             "(default claude-plugin, or codex-plugin for the Codex target).")
+    parser.add_argument("--tag", metavar="TAG", help="Local tag for the commit (default <target>-v<version>).")
     args = parser.parse_args(argv)
+    if target is None:
+        target = TARGETS[args.target]
+    if args.commit_branch == "":
+        args.commit_branch = target.branch
     if args.out is None and not args.commit_branch:
         parser.error("give --out and/or --commit-branch")
     if args.tag and not args.commit_branch:
@@ -340,18 +449,18 @@ def main(argv: list[str] | None = None) -> int:
     try:
         out = args.out
         if out is None:
-            scratch = tempfile.TemporaryDirectory(prefix="claude-payload-")
+            scratch = tempfile.TemporaryDirectory(prefix=f"{target.name}-payload-")
             out = Path(scratch.name) / "payload"
-        files = build_payload(args.source, out)
+        files = build_payload(args.source, out, target)
         size = sum((out / name).stat().st_size for name in files)
         print(f"payload: {len(files)} files, {size} bytes -> {out}")
         if args.commit_branch:
-            info = commit_branch(args.source, out, files, args.commit_branch, args.tag)
+            info = commit_branch(args.source, out, files, args.commit_branch, args.tag, target)
             print(f"branch {info['branch']} -> {info['commit']} (source {info['source']})")
             print(f"local tag {info['tag']} (not pushed)")
         return 0
     except PayloadError as exc:
-        print(f"build_claude_payload: {exc}", file=sys.stderr)
+        print(f"build_{target.name}_payload: {exc}", file=sys.stderr)
         return 1
     finally:
         if scratch is not None:
