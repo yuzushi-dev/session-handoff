@@ -35,8 +35,13 @@ def codex_home(home: Path | None = None) -> Path:
     return (home if home is not None else Path.home()) / ".codex"
 
 
-def _config_path(home: Path | None) -> Path:
+def config_path(home: Path | None) -> Path:
+    """Return the path to ``config.toml`` under the active Codex home."""
     return codex_home(home) / "config.toml"
+
+
+def _config_path(home: Path | None) -> Path:
+    return config_path(home)
 
 
 # --------------------------------------------------------------- TOML fallback
@@ -47,6 +52,10 @@ class _TomlError(ValueError):
 
 
 _BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
+_SPACE_DATETIME = re.compile(
+    r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})?(?=$|[\s,\]}#])"
+)
+_SEMVER_DIR = re.compile(r"^v?(\d+)\.(\d+)(?:\.(\d+))?(?:-(.+))?$")
 _ESCAPES = {"b": "\b", "t": "\t", "n": "\n", "f": "\f", "r": "\r", '"': '"', "\\": "\\"}
 
 
@@ -171,16 +180,25 @@ class _TomlParser:
         quote = self.peek()
         multi = self.text.startswith(quote * 3, self.pos)
         self.pos += 3 if multi else 1
-        if multi and self.peek() == "\n":
-            self.pos += 1
+        if multi:
+            if self.text.startswith("\r\n", self.pos):
+                self.pos += 2
+            elif self.peek() == "\n":
+                self.pos += 1
         out: list[str] = []
         while True:
             if self.pos >= len(self.text):
                 raise self.error("unterminated string")
             char = self.text[self.pos]
             if multi and self.text.startswith(quote * 3, self.pos):
-                self.pos += 3
-                return "".join(out)
+                run = 0
+                while self.pos + run < len(self.text) and self.text[self.pos + run] == quote:
+                    run += 1
+                if run <= 5:
+                    out.append(quote * (run - 3))
+                    self.pos += run
+                    return "".join(out)
+                raise self.error("too many quotes in multiline string")
             if not multi and char == quote:
                 self.pos += 1
                 return "".join(out)
@@ -244,13 +262,22 @@ class _TomlParser:
                 value = self.parse_value()
                 target = table
                 for part in path[:-1]:
-                    target = target.setdefault(part, {})
+                    nested = target.setdefault(part, {})
+                    if not isinstance(nested, dict):
+                        raise self.error("key conflicts with a value")
+                    target = nested
+                if path[-1] in target:
+                    raise self.error("duplicate key")
                 target[path[-1]] = value
                 self.skip_inline_space()
                 if self.peek() == ",":
                     self.pos += 1
                 elif self.peek() != "}":
                     raise self.error("expected ',' or '}'")
+        datetime_match = _SPACE_DATETIME.match(self.text, self.pos)
+        if datetime_match:
+            self.pos = datetime_match.end()
+            return datetime_match.group()
         match = re.compile(r"[^\s,\]}#]+").match(self.text, self.pos)
         if not match:
             raise self.error("missing value")
@@ -299,7 +326,7 @@ def read_config(home: Path | None) -> tuple[dict[str, Any] | None, str]:
         return None, "unreadable"
     try:
         document = _loads(text)
-    except (ValueError, RecursionError) as exc:  # tomllib.TOMLDecodeError is a ValueError
+    except Exception as exc:  # tomllib.TOMLDecodeError is a ValueError; guard fallback bugs too
         _warn_once(path, f"invalid TOML: {exc}")
         return None, "unreadable"
     return document, "ok"
@@ -308,15 +335,64 @@ def read_config(home: Path | None) -> tuple[dict[str, Any] | None, str]:
 # ---------------------------------------------------------------------- probes
 
 
-def _cache_has_server(home: Path | None, marketplace: str) -> bool:
+def _version_sort_key(version_dir: Path) -> tuple[int, tuple[int, int, int, int, str], float, str]:
+    match = _SEMVER_DIR.match(version_dir.name)
+    try:
+        mtime = version_dir.stat().st_mtime
+    except OSError:
+        mtime = 0.0
+    if match:
+        major, minor, patch, pre = match.groups()
+        return (
+            1,
+            (int(major), int(minor), int(patch or 0), 0 if pre else 1, pre or ""),
+            mtime,
+            version_dir.name,
+        )
+    return (0, (0, 0, 0, 0, ""), mtime, version_dir.name)
+
+
+def _cached_plugin_server(home: Path | None, marketplace: str) -> Path | None:
     if not marketplace or marketplace in {".", ".."} or "/" in marketplace or "\\" in marketplace:
-        return False
+        return None
     base = codex_home(home) / "plugins/cache" / marketplace / PLUGIN_NAME
     try:
-        versions = [entry for entry in base.iterdir() if entry.is_dir()]
+        versions = [
+            entry
+            for entry in base.iterdir()
+            if entry.is_dir() and (entry / "server/handoff_mcp.py").is_file()
+        ]
     except OSError:
-        return False
-    return any((version / "server/handoff_mcp.py").is_file() for version in versions)
+        return None
+    if not versions:
+        return None
+    best = max(versions, key=_version_sort_key)
+    return best / "server/handoff_mcp.py"
+
+
+def active_plugin_server(home: Path | None) -> Path | None:
+    """Return the cached ``server/handoff_mcp.py`` of an active Codex plugin, if any.
+
+    Consistent with Codex, a ``[plugins."session-handoff@<marketplace>"]`` table is
+    treated as enabled unless ``enabled = false`` is set explicitly.
+    """
+    document, _status = read_config(home)
+    plugins = document.get("plugins") if isinstance(document, dict) else None
+    if not isinstance(plugins, dict):
+        return None
+    candidates: list[Path] = []
+    for key, table in plugins.items():
+        name, separator, marketplace = key.partition("@")
+        if name != PLUGIN_NAME or not separator:
+            continue
+        if not isinstance(table, dict) or table.get("enabled") is False:
+            continue
+        cached = _cached_plugin_server(home, marketplace)
+        if cached is not None:
+            candidates.append(cached)
+    if not candidates:
+        return None
+    return max(candidates, key=lambda server: _version_sort_key(server.parent.parent))
 
 
 def plugin_active(home: Path | None) -> bool:
@@ -324,21 +400,19 @@ def plugin_active(home: Path | None) -> bool:
 
     The plugin already provides the MCP server and the skill, so a user-level
     ``[mcp_servers.session-handoff]`` entry or skill would duplicate every tool.
-    An unreadable ``config.toml`` counts as not active (with a warning on stderr).
+    Consistent with Codex, omitting ``enabled`` counts as enabled; only
+    ``enabled = false`` disables the plugin. An unreadable ``config.toml`` counts
+    as not active (with a warning on stderr).
     """
+    return active_plugin_server(home) is not None
+
+
+def user_mcp_entry(home: Path | None) -> dict[str, Any] | None:
+    """Return a copy of ``[mcp_servers.session-handoff]`` from ``config.toml`` if present."""
     document, _status = read_config(home)
-    plugins = document.get("plugins") if isinstance(document, dict) else None
-    if not isinstance(plugins, dict):
-        return False
-    for key, table in plugins.items():
-        name, separator, marketplace = key.partition("@")
-        if name != PLUGIN_NAME or not separator:
-            continue
-        if not isinstance(table, dict) or table.get("enabled") is not True:
-            continue
-        if _cache_has_server(home, marketplace):
-            return True
-    return False
+    servers = document.get("mcp_servers") if isinstance(document, dict) else None
+    entry = servers.get(MCP_NAME) if isinstance(servers, dict) else None
+    return dict(entry) if isinstance(entry, dict) else None
 
 
 def has_user_mcp_entry(home: Path | None) -> bool:

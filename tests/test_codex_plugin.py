@@ -8,10 +8,12 @@ import pytest
 
 import server.codex_plugin as codex_plugin
 from server.codex_plugin import (
+    active_plugin_server,
     codex_home,
     has_user_mcp_entry,
     plugin_active,
     read_config,
+    user_mcp_entry,
     user_mcp_state,
 )
 
@@ -81,11 +83,51 @@ def test_fallback_parser_agrees_with_tomllib():
         '[a."b.c"]\nlist = [1,\n  2, # comment\n]\ninline = {x = 1, y = "z"}\n'
         "[[items]]\nname = 'literal'\n[[items]]\nname = \"esc\\n\\u00e9\"\nflag = false\nratio = 1.5\n"
         'multi = """\nline"""\n'
+        'quoted4 = """x""""\n'
+        'quoted5 = """x"""""\n'
     )
     assert codex_plugin._TomlParser(text).parse() == tomllib.loads(text)
 
 
-@pytest.mark.parametrize("text", ['a = ', 'a = "open\n', "[unterminated\n", "a = 1\na = 2\n", "a = [1, 2\n"])
+def test_fallback_parser_handles_space_datetimes_and_read_config_guards_all_errors(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(codex_plugin, "tomllib", None)
+    text = (
+        'created = 1979-05-27 07:32:00\n'
+        'updated = 1979-05-27 07:32:00.5Z\n'
+        'quoted = """x""""\n'
+        '[plugins."session-handoff@yuzushi"]\n'
+    )
+    parsed = codex_plugin._TomlParser(text).parse()
+    assert parsed["created"] == "1979-05-27 07:32:00"
+    assert parsed["updated"] == "1979-05-27 07:32:00.5Z"
+    assert parsed["quoted"] == 'x"'
+
+    home = tmp_path / "home"
+    write_config(home, text)
+    cache_plugin(home)
+    assert plugin_active(home) is True
+
+    # Inline table dotted-key collision raises ValueError (not uncaught TypeError)
+    with pytest.raises(ValueError):
+        codex_plugin._TomlParser("a = { b = 1, b.c = 2 }\n").parse()
+
+    # And even an unexpected parser exception becomes unreadable rather than a traceback
+    home2 = tmp_path / "home2"
+    write_config(home2, "a = { b = 1, b.c = 2 }\n")
+    assert read_config(home2) == (None, "unreadable")
+    assert "inactive" in capsys.readouterr().err
+
+    monkeypatch.setattr(codex_plugin, "_loads", lambda _t: (_ for _ in ()).throw(TypeError("boom")))
+    home3 = tmp_path / "home3"
+    write_config(home3, "ok = true\n")
+    assert read_config(home3) == (None, "unreadable")
+    assert "inactive" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "text",
+    ['a = ', 'a = "open\n', "[unterminated\n", "a = 1\na = 2\n", "a = [1, 2\n", "a = { b = 1, b.c = 2 }\n", 'a = """x""""""\n'],
+)
 def test_fallback_parser_rejects_what_tomllib_rejects(text):
     with pytest.raises(ValueError):
         tomllib.loads(text)
@@ -100,13 +142,39 @@ def test_plugin_active_needs_an_enabled_table_and_the_cached_server(tmp_path, to
     assert plugin_active(home) is False  # enabled but nothing cached
     root = cache_plugin(home)
     assert plugin_active(home) is True
+    assert active_plugin_server(home) == root / "server/handoff_mcp.py"
     write_config(home, '[plugins."session-handoff@yuzushi"]\nenabled = false\n')
     assert plugin_active(home) is False
+    assert active_plugin_server(home) is None
+    # Consistent with Codex, omitting `enabled` keeps the plugin active; only `enabled = false` disables.
     write_config(home, '[plugins."session-handoff@yuzushi"]\n')
-    assert plugin_active(home) is False  # enabled must be literally true
+    assert plugin_active(home) is True
+    assert active_plugin_server(home) == root / "server/handoff_mcp.py"
     write_config(home, '[plugins."session-handoff@yuzushi"]\nenabled = true\n')
     (root / "server/handoff_mcp.py").unlink()
     assert plugin_active(home) is False
+
+
+def test_active_plugin_server_picks_the_highest_cached_version(tmp_path, toml_backend):
+    home = tmp_path / "home"
+    write_config(home, '[plugins."session-handoff@yuzushi"]\n')
+    cache_plugin(home, version="0.7.8")
+    v9 = cache_plugin(home, version="0.7.9")
+    assert active_plugin_server(home) == v9 / "server/handoff_mcp.py"
+    v10 = cache_plugin(home, version="0.10.0")
+    assert active_plugin_server(home) == v10 / "server/handoff_mcp.py"
+
+
+def test_user_mcp_entry_returns_command_args_and_env(tmp_path, toml_backend):
+    home = tmp_path / "home"
+    assert user_mcp_entry(home) is None
+    write_config(home, GUMI_CONFIG)
+    entry = user_mcp_entry(home)
+    assert entry == {
+        "command": "python3",
+        "args": ["/home/gumi/Documenti/session-handoff/server/handoff_mcp.py"],
+        "env": {"SESSION_HANDOFF_CLIENT": "codex"},
+    }
 
 
 def test_plugin_active_accepts_any_marketplace_but_only_its_own_cache(tmp_path, toml_backend):

@@ -472,6 +472,14 @@ def probe_command_matrix(
                 "launcher_status": launcher_status,
                 "plugin": plugin,
             }
+            if duplicate_mcp or duplicate_skill:
+                try:
+                    from . import onboarding
+                except ImportError:
+                    import onboarding
+                status["duplicate_remediation"] = onboarding._setup_command(
+                    PACKAGE_ROOT, root, client
+                )
             if notes:
                 status["notes"] = notes
             status["ready"] = all(
@@ -593,13 +601,18 @@ def render_human(result: dict[str, Any]) -> str:
             f"version={status['version'] or 'unknown'}; launcher={status['launcher_status']}; "
             f"certification={status['certification']}"
         )
+        remediation = status.get("duplicate_remediation") or shlex.join(
+            ["python3", str(PACKAGE_ROOT / "bin/session-handoff"), "setup", "--client", client]
+        )
         if status.get("duplicate_mcp"):
             lines.append(
                 f"  warning: duplicate user-scope MCP entry 'session-handoff' found alongside the active {client.capitalize()} plugin"
+                f" — run: {remediation}"
             )
         if status.get("duplicate_skill"):
             lines.append(
                 f"  warning: duplicate user-level skill 'session-handoff' found alongside the active {client.capitalize()} plugin"
+                f" — run: {remediation}"
             )
         for note in status.get("notes", []):
             lines.append(f"  note: {note}")

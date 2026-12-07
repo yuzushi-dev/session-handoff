@@ -124,19 +124,27 @@ def test_payload_runs_on_its_own_with_version_hash_and_doctor(tmp_path):
 def test_the_mcp_server_answers_from_the_payload_without_the_ui_asset(tmp_path):
     out = tmp_path / "out"
     payload.build_payload(ROOT, out)
+    assert not (out / "assets/openai/read-only.html").exists()
     home = tmp_path / "home"
     home.mkdir()
     requests = "\n".join(json.dumps(r) for r in (
         {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}},
         {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        {"jsonrpc": "2.0", "id": 3, "method": "resources/list"},
+        {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "codex_thread_status", "arguments": {}}},
     )) + "\n"
     env = {"HOME": str(home), "XDG_STATE_HOME": str(home / "s"), "XDG_DATA_HOME": str(home / "d"),
            "XDG_CONFIG_HOME": str(home / "c"), "PATH": "/usr/bin:/bin", "SESSION_HANDOFF_CLIENT": "codex"}
     result = subprocess.run(["python3", str(out / "server/handoff_mcp.py")], input=requests, env=env,
                             capture_output=True, text=True, timeout=30, check=True)
-    replies = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
-    names = {tool["name"] for tool in replies[1]["result"]["tools"]}
-    assert {"handoff_create", "handoff_read", "handoff_migrate", "handoff_setup"} <= names
+    replies = {reply["id"]: reply for reply in (json.loads(line) for line in result.stdout.splitlines() if line.strip())}
+    tools = {tool["name"]: tool for tool in replies[2]["result"]["tools"]}
+    assert {"handoff_create", "handoff_read", "handoff_migrate", "handoff_setup", "codex_thread_status"} <= set(tools)
+    status_tool = tools["codex_thread_status"]
+    assert "_meta" not in status_tool or "ui" not in status_tool["_meta"]
+    assert replies[3]["result"] == {"resources": []}
+    assert "error" not in replies[4] and replies[4]["result"].get("isError") is not True
+    assert replies[4]["result"]["content"]
 
 
 def test_build_fails_when_an_allowlisted_file_is_missing(tmp_path):

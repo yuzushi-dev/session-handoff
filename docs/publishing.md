@@ -89,9 +89,13 @@ Codex allowlist (33 files, roughly 0.55 MB): `.codex-plugin/plugin.json`,
 `hooks/hooks.json` with the two hook scripts and the `server/*.py` modules it
 runs, `bin/session-handoff`, the skill, the plugin icon, `LICENSE`, and a
 reduced `package.json` with the `sessionHandoffPayload: "codex"` marker. No
-README, docs, tests, benchmark, UI bundle, screenshot, Claude manifest, commands
-or Claude mod. The build also fails when a manifest path or a script run by
-`hooks/hooks.json` is not in the payload.
+README, docs, tests, benchmark, screenshot, Claude manifest, commands or Claude
+mod. The optional OpenAI MCP App HTML asset (`assets/openai/read-only.html`,
+~451 KB) is also intentionally excluded from the reduced Codex payload:
+`codex_thread_status` continues to work normally without `_meta.ui` and
+`resources/list` is empty (the full npm package keeps the asset). The build
+also fails when a manifest path or a script run by `hooks/hooks.json` is not in
+the payload.
 
        python3 scripts/build_codex_payload.py --commit-branch
 
@@ -107,8 +111,9 @@ Point the Codex marketplace entry at the tag:
 `python3 scripts/build_claude_payload.py --target codex` builds the same thing.
 
 When the Codex plugin is enabled (a `[plugins."session-handoff@<marketplace>"]`
-table with `enabled = true` in `$CODEX_HOME/config.toml`, and the plugin cached
-under `plugins/cache/`), `setup --client codex` installs the launcher only: no
+table in `$CODEX_HOME/config.toml` with `enabled` omitted or `true` — only
+`enabled = false` disables — and the plugin cached under `plugins/cache/`),
+`setup --client codex` installs the launcher only: no
 `[mcp_servers.session-handoff]` entry and no `~/.codex/skills` copy, because the
 plugin provides both. That is also what the SessionStart onboarding runs from
 the slim payload. `session-handoff doctor` flags a leftover user MCP entry or

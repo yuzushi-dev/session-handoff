@@ -683,33 +683,51 @@ def _with_control_path(client: str, args: list[str], control: Path) -> list[str]
         f"mcp_servers.session-handoff.env.{CONTROL_PROTOCOL_ENV}={json.dumps(CONTROL_PROTOCOL_VERSION)}",
         f"mcp_servers.session-handoff.env.{CLIENT_ENV}={json.dumps(client)}",
     ]
-    if _codex_plugin_supplies_the_mcp_server():
-        # Launcher-only setup: the plugin provides the MCP server and config.toml has no
-        # [mcp_servers.session-handoff] table.  The env overrides above would then create
+    if _codex_needs_mcp_transport():
+        # config.toml has no [mcp_servers.session-handoff] table with a transport
+        # (e.g. launcher-only setup, whether the plugin is currently enabled or
+        # disabled, or a fresh config).  The env overrides above would then create
         # a table without a transport, which Codex rejects ("invalid transport") and
-        # refuses to start.  Give the override its transport; it replaces the plugin's
-        # entry of the same name for this run and writes nothing to config.toml.
-        server = Path(__file__).resolve().with_name("handoff_mcp.py")
+        # refuses to start.  Give the override its transport (preferring the enabled
+        # plugin's cached server so updates do not lag behind the bundle); it
+        # replaces the plugin's entry of the same name for this run and writes
+        # nothing to config.toml.
+        server = _codex_mcp_server_path()
         settings += [
             'mcp_servers.session-handoff.command="python3"',
-            f"mcp_servers.session-handoff.args={json.dumps([str(server)])}",
+            f"mcp_servers.session-handoff.args={json.dumps([str(server)], ensure_ascii=False)}",
         ]
     prefix = [item for setting in settings if setting not in args for item in ("-c", setting)]
     return [*prefix, *args]
 
 
-def _codex_plugin_supplies_the_mcp_server() -> bool:
+def _codex_supervisor_home() -> Path:
     selected = os.environ.get("SESSION_HANDOFF_HOME")
-    home = Path(selected).expanduser() if selected else Path.home()
+    return Path(selected).expanduser() if selected else Path.home()
+
+
+def _codex_needs_mcp_transport() -> bool:
+    home = _codex_supervisor_home()
     try:
-        if not codex_plugin.plugin_active(home):
-            return False
-        document, _status = codex_plugin.read_config(home)
-        servers = document.get("mcp_servers") if isinstance(document, dict) else None
-        entry = servers.get("session-handoff") if isinstance(servers, dict) else None
+        document, status = codex_plugin.read_config(home)
     except Exception:
         return False
+    if status == "unreadable":
+        return False
+    servers = document.get("mcp_servers") if isinstance(document, dict) else None
+    entry = servers.get("session-handoff") if isinstance(servers, dict) else None
     return not (isinstance(entry, dict) and ("command" in entry or "url" in entry))
+
+
+def _codex_mcp_server_path() -> Path:
+    home = _codex_supervisor_home()
+    try:
+        cached = codex_plugin.active_plugin_server(home)
+    except Exception:
+        cached = None
+    if cached is not None:
+        return cached
+    return Path(__file__).resolve().with_name("handoff_mcp.py")
 
 
 def _managed_launcher(executable: str, client: str) -> Path | None:

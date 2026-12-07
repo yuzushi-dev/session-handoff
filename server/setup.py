@@ -29,6 +29,7 @@ except ImportError:  # Loaded as a top-level module by the onboarding fallback.
 
 CLIENTS = ("codex", "claude")
 STATE_PATH = Path(".config/session-handoff/state.json")
+NOTICE_MARKER_PATH = Path(".config/session-handoff/launcher-notice-v1")
 BUNDLE_PATH = Path(".local/share/session-handoff/plugin")
 BACKUP_SUFFIX = ".session-handoff-original"
 BUNDLE_ENTRIES = (
@@ -72,19 +73,21 @@ CLAUDE_REQUIRED_ENTRIES = (
 )
 # A client whose plugin is enabled gets the launcher only, so the reduced plugin
 # payload of that client suffices: the launcher entries plus its plugin manifest.
-CLAUDE_LAUNCHER_ONLY_REQUIRED_ENTRIES = (
-    ".claude-plugin",
+# Once managed launcher-only, only the shared launcher runtime entries are needed
+# from the persistent bundle (its manifest lives in its own plugin cache).
+COMMON_LAUNCHER_ONLY_REQUIRED_ENTRIES = (
     "package.json",
     "bin",
     "server",
     "LICENSE",
 )
+CLAUDE_LAUNCHER_ONLY_REQUIRED_ENTRIES = (
+    ".claude-plugin",
+    *COMMON_LAUNCHER_ONLY_REQUIRED_ENTRIES,
+)
 CODEX_LAUNCHER_ONLY_REQUIRED_ENTRIES = (
     ".codex-plugin",
-    "package.json",
-    "bin",
-    "server",
-    "LICENSE",
+    *COMMON_LAUNCHER_ONLY_REQUIRED_ENTRIES,
 )
 LAUNCHER_ONLY_REQUIRED_ENTRIES = {
     "claude": CLAUDE_LAUNCHER_ONLY_REQUIRED_ENTRIES,
@@ -104,6 +107,18 @@ def _skill_path(home: Path, client: str) -> Path:
     return codex_home(home) / "skills/session-handoff/SKILL.md"
 
 
+def _skill_cleanup_paths(home: Path, client: str) -> list[Path]:
+    primary = _skill_path(home, client)
+    paths = [primary]
+    if client == "codex":
+        # Versions <= 0.7.7 always wrote the Codex skill under <home>/.codex/skills
+        # even when CODEX_HOME pointed elsewhere.
+        legacy = home / ".codex/skills/session-handoff/SKILL.md"
+        if legacy != primary:
+            paths.append(legacy)
+    return paths
+
+
 def _plugin_active(client: str, home: Path) -> bool:
     module = claude_plugin if client == "claude" else codex_plugin
     return module.plugin_active(home)
@@ -112,6 +127,11 @@ def _plugin_active(client: str, home: Path) -> bool:
 def _user_mcp_state(client: str, home: Path, server: Path) -> str:
     module = claude_plugin if client == "claude" else codex_plugin
     return module.user_mcp_state(home, server)
+
+
+def _user_mcp_entry(client: str, home: Path) -> dict[str, object] | None:
+    module = claude_plugin if client == "claude" else codex_plugin
+    return module.user_mcp_entry(home)
 
 
 def _validate_clients(clients: list[str]) -> list[str]:
@@ -325,15 +345,42 @@ def _mcp_add_command(client: str, executable: Path, server: Path) -> list[str]:
     ]
 
 
+def _mcp_restore_command(
+    client: str,
+    executable: Path,
+    server: Path,
+    original_entry: dict[str, object] | None,
+) -> list[str]:
+    if isinstance(original_entry, dict) and isinstance(original_entry.get("command"), str):
+        command = _mcp_command(client, executable, "add")
+        env_map = original_entry.get("env")
+        if isinstance(env_map, dict):
+            for key, value in env_map.items():
+                if isinstance(key, str) and isinstance(value, str):
+                    command += ["--env", f"{key}={value}"]
+        command += ["--", original_entry["command"]]
+        args = original_entry.get("args")
+        if isinstance(args, list):
+            command.extend(arg for arg in args if isinstance(arg, str))
+        return command
+    return _mcp_add_command(client, executable, server)
+
+
 def _required_bundle_entries(
     clients: list[str],
     launcher_only: list[str] | None = None,
+    *,
+    include_manifest: bool = True,
 ) -> tuple[str, ...]:
     only = set(launcher_only or ())
     required: list[str] = []
     for client in clients:
         if client in only:
-            entries = LAUNCHER_ONLY_REQUIRED_ENTRIES[client]
+            entries = (
+                LAUNCHER_ONLY_REQUIRED_ENTRIES[client]
+                if include_manifest
+                else COMMON_LAUNCHER_ONLY_REQUIRED_ENTRIES
+            )
         elif client == "codex":
             entries = CODEX_REQUIRED_ENTRIES
         else:
@@ -410,7 +457,9 @@ def _stage_bundle(
         # Never replace a bundle that serves a managed client with a source that
         # lacks its entries; with no bundle on disk the source must carry them all.
         bundle_present = bundle.is_dir()
-        managed_required = _required_bundle_entries(managed_clients, managed_launcher_only)
+        managed_required = _required_bundle_entries(
+            managed_clients, managed_launcher_only, include_manifest=False
+        )
         missing_managed = [
             name
             for name in managed_required
@@ -468,6 +517,41 @@ def _restore(path: Path, snapshot: tuple[str, bytes | str, int] | None) -> None:
     else:
         path.write_bytes(value)
         path.chmod(mode)
+
+
+def _restore_file_atomic(path: Path, snapshot: tuple[str, bytes | str, int] | None) -> None:
+    if snapshot is None or snapshot[0] != "file":
+        _restore(path, snapshot)
+        return
+    _, value, mode = snapshot
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.rollback.tmp")
+    temporary.write_bytes(value)
+    temporary.chmod(mode)
+    os.replace(temporary, path)
+
+
+def _mark_notice_uninstalled(home: Path) -> None:
+    marker = home / NOTICE_MARKER_PATH
+    try:
+        info = marker.lstat()
+    except OSError:
+        return
+    if not stat.S_ISREG(info.st_mode):
+        return
+    try:
+        descriptor = os.open(
+            marker,
+            os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+        )
+    except OSError:
+        return
+    try:
+        os.write(descriptor, b"uninstalled\n")
+    except OSError:
+        pass
+    finally:
+        os.close(descriptor)
 
 
 def _wrapper(client: str, supervisor: Path, executable: Path) -> str:
@@ -581,18 +665,22 @@ def install_setup(
             clients=selected,
             launcher_only=[client for client in plugin_clients if client in selected],
             managed_clients=managed,
-            managed_launcher_only=[
-                client
-                for client in dict.fromkeys([*previous_launcher_only, *plugin_clients])
-                if client in managed
-            ],
+            managed_launcher_only=[client for client in plugin_clients if client in managed],
         )
         old_bundle: Path | None = None
         skill_changes: list[tuple[Path, tuple[str, bytes | str, int] | None]] = []
         launcher_changes: list[tuple[Path, Path | None, tuple[str, bytes | str, int] | None]] = []
         registered: list[tuple[str, Path]] = []
         orphaned: list[str] = []
-        removed_registrations: list[tuple[str, Path]] = []
+        removed_registrations: list[
+            tuple[
+                str,
+                Path,
+                dict[str, object] | None,
+                Path | None,
+                tuple[str, bytes | str, int] | None,
+            ]
+        ] = []
         try:
             if bundle.exists():
                 old_bundle = Path(tempfile.mkdtemp(prefix=f".{bundle.name}.rollback-", dir=bundle.parent))
@@ -603,13 +691,16 @@ def install_setup(
 
             for client in all_clients:
                 skill = Path(plan["skills"][client])
-                snapshot = _capture(skill)
                 if client in plugin_clients:
                     # The plugin ships the skill: drop only our own earlier copy.
-                    if skill.is_file() and skill_hashes.get(client) == _digest(skill.read_text(encoding="utf-8")):
-                        skill_changes.append((skill, snapshot))
-                        _remove(skill)
+                    for candidate in _skill_cleanup_paths(home, client):
+                        if candidate.is_file() and skill_hashes.get(client) == _digest(
+                            candidate.read_text(encoding="utf-8")
+                        ):
+                            skill_changes.append((candidate, _capture(candidate)))
+                            _remove(candidate)
                     continue
+                snapshot = _capture(skill)
                 if snapshot is not None and skill.read_text(encoding="utf-8") == skill_content:
                     continue
                 skill_changes.append((skill, snapshot))
@@ -624,6 +715,9 @@ def install_setup(
                     # The plugin ships the MCP server: remove only our own earlier
                     # user entry, matched by server path; never when foreign or unknown.
                     if registered_before and _user_mcp_state(client, home, server) == "ours":
+                        original_entry = _user_mcp_entry(client, home)
+                        cfg_path = codex_plugin.config_path(home) if client == "codex" else None
+                        cfg_before = _capture(cfg_path) if cfg_path is not None else None
                         command = _mcp_command(client, executable, "remove")
                         try:
                             runner(command)
@@ -639,11 +733,18 @@ def install_setup(
                                 file=sys.stderr,
                             )
                         else:
-                            removed_registrations.append((client, executable))
+                            removed_registrations.append(
+                                (client, executable, original_entry, cfg_path, cfg_before)
+                            )
                     continue
                 if registered_before:
+                    original_entry = _user_mcp_entry(client, home)
+                    cfg_path = codex_plugin.config_path(home) if client == "codex" else None
+                    cfg_before = _capture(cfg_path) if cfg_path is not None else None
                     runner(_mcp_command(client, executable, "remove"))
-                    removed_registrations.append((client, executable))
+                    removed_registrations.append(
+                        (client, executable, original_entry, cfg_path, cfg_before)
+                    )
                 runner(_mcp_add_command(client, executable, server))
                 registered.append((client, executable))
 
@@ -707,9 +808,18 @@ def install_setup(
                     runner(_mcp_command(client, executable, "remove"))
                 except (OSError, subprocess.CalledProcessError, RuntimeError):
                     pass
-            for client, executable in reversed(removed_registrations):
+            for client, executable, original_entry, cfg_path, cfg_before in reversed(
+                removed_registrations
+            ):
                 try:
-                    runner(_mcp_add_command(client, executable, server))
+                    if (
+                        cfg_path is not None
+                        and cfg_before is not None
+                        and _capture(cfg_path) != cfg_before
+                    ):
+                        _restore_file_atomic(cfg_path, cfg_before)
+                    else:
+                        runner(_mcp_restore_command(client, executable, server, original_entry))
                 except (OSError, subprocess.CalledProcessError, RuntimeError):
                     pass
             for skill, snapshot in reversed(skill_changes):
@@ -774,9 +884,12 @@ def restore_setup(
                 raise SetupError(f"original launcher is missing: {backup}")
             restore_plan.append((client, launcher, backup, target))
 
+        server = Path(os.path.abspath(home / BUNDLE_PATH)) / "server/handoff_mcp.py"
         for client, launcher, backup, target in restore_plan:
             if client in launcher_only and client not in orphans:
                 continue  # the plugin owns the MCP server; setup holds no registration
+            if client in orphans and _user_mcp_state(client, home, server) != "ours":
+                continue  # already removed manually, replaced by a foreign entry, or unreadable
             try:
                 runner(_mcp_command(client, target if target.exists() else backup, "remove"))
             except (OSError, subprocess.CalledProcessError):
@@ -789,9 +902,11 @@ def restore_setup(
                 _remove(backup)
 
         for client in selected:
-            skill = _skill_path(home, client)
-            if skill.is_file() and skill_hashes.get(client) == _digest(skill.read_text(encoding="utf-8")):
-                _remove(skill)
+            for skill in _skill_cleanup_paths(home, client):
+                if skill.is_file() and skill_hashes.get(client) == _digest(
+                    skill.read_text(encoding="utf-8")
+                ):
+                    _remove(skill)
         if remaining:
             state["clients"] = remaining
             for key in ("launchers", "backups", "targets", "skill_hashes"):
@@ -808,6 +923,7 @@ def restore_setup(
             bundle = Path(os.path.abspath(home / BUNDLE_PATH))
             _remove(bundle)
             _remove(state_path)
+            _mark_notice_uninstalled(home)
         return {
             "restored": True,
             "already_clean": False,

@@ -2,11 +2,13 @@
 
 import json
 import os
+import shlex
 import shutil
+import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
-import shlex
 
 try:
     from . import telemetry, setup
@@ -17,42 +19,96 @@ except ImportError:  # direct MCP server execution
     from command_matrix import SESSION_ID_NAMES
 
 
+_IN_PROGRESS_TTL_SECONDS = 60.0
+
+
 def _home() -> Path:
     selected = os.environ.get("SESSION_HANDOFF_HOME")
     return (Path(selected).expanduser() if selected is not None else Path.home()).resolve()
 
 
-def _managed_clients(home: Path) -> set[str]:
+def _setup_state(home: Path) -> tuple[set[str], set[str]]:
     try:
         state = json.loads((home / setup.STATE_PATH).read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return set()
-    clients = state.get("clients") if isinstance(state, dict) else None
-    return {client for client in clients if isinstance(client, str)} if isinstance(clients, list) else set()
+        return set(), set()
+    if not isinstance(state, dict):
+        return set(), set()
+    clients = state.get("clients")
+    launcher_only = state.get("launcher_only")
+    managed = {client for client in clients if isinstance(client, str)} if isinstance(clients, list) else set()
+    only = (
+        {client for client in launcher_only if isinstance(client, str)}
+        if isinstance(launcher_only, list)
+        else set()
+    )
+    return managed, only
+
+
+def _managed_clients(home: Path) -> set[str]:
+    return _setup_state(home)[0]
 
 
 def _install_in_progress(home: Path, plugin_root: Path | None = None) -> str | None:
     """The detected client while its automatic setup may still be running.
 
-    The first-session notice claims ``launcher-notice-v1`` before spawning setup and
-    removes it again if setup fails; ``state.json`` appears once setup succeeds.
+    The first-session notice claims ``launcher-notice-v1`` (0 bytes) before spawning
+    setup and removes it again if setup fails; ``state.json`` appears once setup
+    succeeds.  Manual notices and uninstall write a non-empty state tag into the
+    marker, and stale markers expire after ``_IN_PROGRESS_TTL_SECONDS``.
     """
-    if (home / setup.STATE_PATH).is_file() or not (home / ".config/session-handoff/launcher-notice-v1").exists():
+    if (home / setup.STATE_PATH).is_file():
+        return None
+    marker = home / setup.NOTICE_MARKER_PATH
+    try:
+        info = marker.lstat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_size > 0:
+        return None
+    if time.time() - info.st_mtime > _IN_PROGRESS_TTL_SECONDS:
         return None
     return _detect_client(plugin_root)
+
+
+def _can_install_locally(plugin_root: Path, home: Path, client: str) -> bool:
+    """True when ``plugin_root`` carries every entry needed to set up ``client``."""
+    if not setup._reduced_payload(plugin_root):
+        return True
+    managed = sorted(_managed_clients(home))
+    all_clients = list(dict.fromkeys([*managed, client]))
+    plugin_clients = setup._plugin_clients(home, all_clients)
+    required = setup._required_bundle_entries(
+        [client], [item for item in plugin_clients if item == client]
+    )
+    if not all(setup._entry_present(plugin_root, name) for name in required):
+        return False
+    if managed:
+        bundle = home / setup.BUNDLE_PATH
+        bundle_present = bundle.is_dir()
+        managed_required = setup._required_bundle_entries(
+            managed,
+            [item for item in plugin_clients if item in managed],
+            include_manifest=False,
+        )
+        if any(
+            (not bundle_present or setup._entry_present(bundle, name))
+            and not setup._entry_present(plugin_root, name)
+            for name in managed_required
+        ):
+            return False
+    return True
 
 
 def _setup_command(plugin_root: Path, home: Path, client: str) -> str:
     """The command that sets up ``client`` from this plugin root, or the npm one.
 
     A reduced plugin payload (see scripts/build_*_payload.py) can only set up the
-    client whose plugin it is, launcher-only; any other client needs the full package.
+    client whose plugin it is, launcher-only, and cannot replace a bundle that
+    serves another full-install managed client; any other case needs the full package.
     """
-    if setup._reduced_payload(plugin_root):
-        launcher_only = [client] if setup._plugin_active(client, home) else []
-        required = setup._required_bundle_entries([client], launcher_only)
-        if not all(setup._entry_present(plugin_root, name) for name in required):
-            return f"npx session-handoff@latest setup --client {client}"
+    if not _can_install_locally(plugin_root, home, client):
+        return f"npx session-handoff@latest setup --client {client}"
     return shlex.join(["python3", str(plugin_root / "bin/session-handoff"), "setup", "--client", client])
 
 
@@ -62,11 +118,17 @@ def installation_commands(
     """Setup commands for the clients that still need them.
 
     A client whose launcher setup already installed (``state.json``) or is installing
-    right now is left out, so nothing suggests a second setup (or npx) for it.
+    right now is left out, unless its plugin is now active while setup still holds a
+    full (non-``launcher_only``) registration that needs cleanup.
     """
     home = home or _home()
     cli = str(plugin_root / "bin/session-handoff")
-    done = _managed_clients(home)
+    managed, launcher_only = _setup_state(home)
+    done = {
+        client
+        for client in managed
+        if client in launcher_only or not setup._plugin_active(client, home)
+    }
     if skip_in_progress:
         pending = _install_in_progress(home, plugin_root)
         if pending:
@@ -151,6 +213,7 @@ def launcher_notice(plugin_root: Path) -> str | None:
     if (home / setup.STATE_PATH).is_file():
         return None  # setup already ran for this install; respect what's already configured
     directory_fd = None
+    descriptor = None
     try:
         # Reuse the consent store's private, no-symlink directory traversal.
         _, directory_fd = telemetry._open_secure_directory(
@@ -160,29 +223,39 @@ def launcher_notice(plugin_root: Path) -> str | None:
             "launcher-notice-v1", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
             0o600, dir_fd=directory_fd,
         )
-        os.close(descriptor)
     except (OSError, telemetry.TelemetryConfigError):
         return None
     finally:
         if directory_fd is not None:
             os.close(directory_fd)
 
-    commands = installation_commands(plugin_root, home, skip_in_progress=False)
-    client = _detect_client(plugin_root)
-    if client is not None and shutil.which(client) is None:
-        client = None  # detected via env, but not runnable here: don't spawn a doomed install
-    if client is None:
-        return (
-            "session-handoff — Automatic session switching (optional)\n"
-            "Enable this to open a fresh CLI session after a handoff or migrate between clients. "
-            "Run the command for your client in a terminal:\n"
-            f"Claude Code:\n{commands['setup_commands']['claude']}\n"
-            f"Codex:\n{commands['setup_commands']['codex']}\n"
-            "Setup shows the changes and asks before wrapping the selected client command. "
-            "Restart your terminal, then launch claude or codex from it. "
-            "This does not restart a desktop app or IDE session. "
-            "Skip setup to keep resuming handoffs manually. Telemetry is a separate choice."
-        )
+    try:
+        commands = installation_commands(plugin_root, home, skip_in_progress=False)
+        client = _detect_client(plugin_root)
+        if client is not None and shutil.which(client) is None:
+            client = None  # detected via env, but not runnable here: don't spawn a doomed install
+        if client is not None and not _can_install_locally(plugin_root, home, client):
+            client = None  # reduced payload cannot install this client here; show manual notice
+        if client is None:
+            os.write(descriptor, b"manual\n")
+            os.close(descriptor)
+            descriptor = None
+            return (
+                "session-handoff — Automatic session switching (optional)\n"
+                "Enable this to open a fresh CLI session after a handoff or migrate between clients. "
+                "Run the command for your client in a terminal:\n"
+                f"Claude Code:\n{commands['setup_commands']['claude']}\n"
+                f"Codex:\n{commands['setup_commands']['codex']}\n"
+                "Setup shows the changes and asks before wrapping the selected client command. "
+                "Restart your terminal, then launch claude or codex from it. "
+                "This does not restart a desktop app or IDE session. "
+                "Skip setup to keep resuming handoffs manually. Telemetry is a separate choice."
+            )
+        os.close(descriptor)
+        descriptor = None
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
 
     try:
         _spawn_detached_setup(plugin_root, client)

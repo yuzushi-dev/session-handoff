@@ -2,17 +2,20 @@
 
 import importlib.util
 import json
+import os
 import shlex
 import shutil
 import subprocess
 import sys
 import time
+import tomllib
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 import server.command_matrix as command_matrix
+import server.setup as _setup_impl
 from server import onboarding
 from server.command_matrix import probe_command_matrix
 from server.setup import (
@@ -243,6 +246,30 @@ def test_launcher_only_codex_gets_its_mcp_back_when_the_plugin_is_disabled(tmp_p
     assert state_of(home)["launcher_only"] == []
 
 
+def _enable_claude_plugin(home: Path, enabled: bool = True) -> Path:
+    root = home / ".claude/plugins/cache/yuzushi/session-handoff/0.7.8"
+    (root / "server").mkdir(parents=True, exist_ok=True)
+    (root / "server/handoff_mcp.py").write_text("", encoding="utf-8")
+    (home / ".claude/plugins/installed_plugins.json").write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "plugins": {
+                    "session-handoff@yuzushi": [
+                        {"scope": "user", "installPath": str(root)}
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (home / ".claude/settings.json").write_text(
+        json.dumps({"enabledPlugins": {"session-handoff@yuzushi": enabled}}),
+        encoding="utf-8",
+    )
+    return root
+
+
 def test_setup_honors_codex_home_for_skill_and_plugin(tmp_path, monkeypatch):
     home, launcher = _codex_home(tmp_path)
     custom = tmp_path / "custom-codex"
@@ -250,6 +277,124 @@ def test_setup_honors_codex_home_for_skill_and_plugin(tmp_path, monkeypatch):
     _install(home, launcher, Runner())
     assert (custom / "skills/session-handoff/SKILL.md").is_file()
     assert not (home / ".codex/skills/session-handoff/SKILL.md").exists()
+
+
+def test_legacy_codex_skill_under_dot_codex_is_cleaned_when_codex_home_is_elsewhere(
+    tmp_path, monkeypatch
+):
+    # Installed by <= 0.7.7 (when skill went to <home>/.codex/skills regardless of CODEX_HOME).
+    home, launcher = _codex_home(tmp_path)
+    _install(home, launcher, Runner())
+    legacy = home / ".codex/skills/session-handoff/SKILL.md"
+    legacy_bak = legacy.with_name("SKILL.md.bak-20260918")
+    legacy_bak.write_text("bak\n", encoding="utf-8")
+    assert legacy.is_file()
+
+    # Now CODEX_HOME points elsewhere with the plugin active: launcher-only setup removes legacy owned skill.
+    custom = tmp_path / "custom-codex"
+    monkeypatch.setenv("CODEX_HOME", str(custom))
+    cached = custom / "plugins/cache/yuzushi/session-handoff/0.7.8/server"
+    cached.mkdir(parents=True)
+    (cached / "handoff_mcp.py").write_text("", encoding="utf-8")
+    (custom / "config.toml").write_text('[plugins."session-handoff@yuzushi"]\n', encoding="utf-8")
+
+    _install(home, launcher, Runner())
+
+    assert not legacy.exists() and legacy_bak.read_text(encoding="utf-8") == "bak\n"
+
+    # Also verify restore_setup removes a legacy owned skill (and preserves a user-edited one).
+    home2, launcher2 = _codex_home(tmp_path / "second")
+    monkeypatch.delenv("CODEX_HOME")
+    _install(home2, launcher2, Runner())
+    legacy2 = home2 / ".codex/skills/session-handoff/SKILL.md"
+    assert legacy2.is_file()
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "other-codex"))
+    restore_setup(home2, runner=Runner())
+    assert not legacy2.exists()
+
+    home3, launcher3 = _codex_home(tmp_path / "third")
+    monkeypatch.delenv("CODEX_HOME")
+    _install(home3, launcher3, Runner())
+    legacy3 = home3 / ".codex/skills/session-handoff/SKILL.md"
+    legacy3.write_text("user edited legacy skill\n", encoding="utf-8")
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "other-codex-3"))
+    restore_setup(home3, runner=Runner())
+    assert legacy3.read_text(encoding="utf-8") == "user edited legacy skill\n"
+
+
+def test_rollback_restores_exact_checkout_entry_and_custom_env_for_mock_runner(tmp_path, monkeypatch):
+    home, launcher = _codex_home(tmp_path)
+    _install(home, launcher, Runner())
+    checkout = tmp_path / "Documenti/session-handoff"
+    (checkout / "server").mkdir(parents=True)
+    (checkout / "server/handoff_mcp.py").write_text("", encoding="utf-8")
+    (checkout / "package.json").write_text(json.dumps({"name": "session-handoff"}), encoding="utf-8")
+    checkout_server = checkout / "server/handoff_mcp.py"
+    write_config(
+        home,
+        f'[plugins."session-handoff@yuzushi"]\nenabled = true\n\n'
+        f'[mcp_servers.session-handoff]\ncommand = "python3"\nargs = ["{checkout_server}"]\n\n'
+        f'[mcp_servers.session-handoff.env]\nSESSION_HANDOFF_CLIENT = "codex"\nMY_VAR = "keep-me"\n',
+    )
+    enable_plugin(home)
+    # Re-write with both plugin + checkout + custom env intact
+    write_config(
+        home,
+        f'[plugins."session-handoff@yuzushi"]\nenabled = true\n\n'
+        f'[mcp_servers.session-handoff]\ncommand = "python3"\nargs = ["{checkout_server}"]\n\n'
+        f'[mcp_servers.session-handoff.env]\nSESSION_HANDOFF_CLIENT = "codex"\nMY_VAR = "keep-me"\n',
+    )
+
+    monkeypatch.setattr(_setup_impl, "_write_json", lambda *_a, **_k: (_ for _ in ()).throw(OSError("disk full")))
+    runner = Runner()
+
+    with pytest.raises(OSError, match="disk full"):
+        _install(home, launcher, runner)
+
+    removes = runner.mcp("codex", "remove")
+    adds = runner.mcp("codex", "add")
+    assert len(removes) == 1 and len(adds) == 1
+    rollback_cmd = adds[0]
+    assert "--env" in rollback_cmd
+    assert "MY_VAR=keep-me" in rollback_cmd
+    assert "SESSION_HANDOFF_CLIENT=codex" in rollback_cmd
+    assert str(checkout_server) in rollback_cmd
+    assert str(home / BUNDLE / "server/handoff_mcp.py") not in rollback_cmd
+
+
+def test_rollback_restores_exact_config_toml_when_remove_modified_disk(tmp_path, monkeypatch):
+    home, launcher = _codex_home(tmp_path)
+    _install(home, launcher, Runner())
+    checkout = tmp_path / "Documenti/session-handoff"
+    (checkout / "server").mkdir(parents=True)
+    (checkout / "server/handoff_mcp.py").write_text("", encoding="utf-8")
+    (checkout / "package.json").write_text(json.dumps({"name": "session-handoff"}), encoding="utf-8")
+    checkout_server = checkout / "server/handoff_mcp.py"
+    enable_plugin(home)
+    original_toml = (
+        '# user comment preserved\n'
+        '[plugins."session-handoff@yuzushi"]\nenabled = true\n\n'
+        f'[mcp_servers.session-handoff]\ncommand = "python3"\nargs = ["{checkout_server}"]\n'
+        'tool_timeout_sec = 120\n\n'
+        '[mcp_servers.session-handoff.env]\nSESSION_HANDOFF_CLIENT = "codex"\nMY_VAR = "keep-me"\n'
+    )
+    write_config(home, original_toml)
+
+    calls = []
+
+    def disk_mutating_runner(argv):
+        calls.append(list(argv))
+        if argv[1:3] == ["mcp", "remove"]:
+            # Simulate real `codex mcp remove` stripping the table from config.toml
+            write_config(home, '[plugins."session-handoff@yuzushi"]\nenabled = true\n')
+
+    monkeypatch.setattr(_setup_impl, "_write_json", lambda *_a, **_k: (_ for _ in ()).throw(OSError("disk full")))
+
+    with pytest.raises(OSError, match="disk full"):
+        _install(home, launcher, disk_mutating_runner)
+
+    assert (home / ".codex/config.toml").read_text(encoding="utf-8") == original_toml
+    assert len(calls) == 1 and calls[0][1:3] == ["mcp", "remove"]
 
 
 # --------------------------------------------- a failed removal never leaves a silent orphan
@@ -303,6 +448,63 @@ def test_uninstall_removes_a_tracked_orphan_registration(tmp_path, capsys):
 
     assert len(runner.mcp("codex", "remove")) == 1
     assert not (home / STATE_PATH).exists()
+
+
+@pytest.mark.parametrize("client", ["codex", "claude"])
+def test_uninstall_skips_orphan_when_foreign_or_already_absent(tmp_path, capsys, client):
+    # Case (a): orphan replaced by foreign entry -> uninstall must NOT run mcp remove.
+    home = tmp_path / "foreign"
+    launcher = _stub(home / f".local/bin/{client}", f"{client} 1")
+    install_setup(PACKAGE, home, [client], executable_paths={client: launcher}, runner=Runner())
+    server = home / BUNDLE / "server/handoff_mcp.py"
+    if client == "codex":
+        register_mcp(home, server)
+        enable_plugin(home)
+    else:
+        (home / ".claude.json").write_text(
+            json.dumps({"mcpServers": {"session-handoff": {"command": "python3", "args": [str(server)]}}})
+        )
+        _enable_claude_plugin(home)
+    install_setup(PACKAGE, home, [client], executable_paths={client: launcher}, runner=Runner(fail_remove=True))
+    capsys.readouterr()
+
+    if client == "codex":
+        write_config(home, '[plugins."session-handoff@yuzushi"]\nenabled = true\n[mcp_servers.session-handoff]\ncommand = "mine"\nargs = ["x"]\n')
+    else:
+        (home / ".claude.json").write_text(
+            json.dumps({"mcpServers": {"session-handoff": {"command": "mine", "args": ["x"]}}})
+        )
+
+    runner_foreign = Runner(fail_remove=True)
+    restore_setup(home, runner=runner_foreign)
+    assert runner_foreign.mcp(client, "remove") == []
+
+    # Case (b): user manually removed the orphan entry before running uninstall -> must succeed,
+    # even when `mcp remove` on an absent entry would exit non-zero (as Claude CLI does).
+    home2 = tmp_path / "absent"
+    launcher2 = _stub(home2 / f".local/bin/{client}", f"{client} 1")
+    install_setup(PACKAGE, home2, [client], executable_paths={client: launcher2}, runner=Runner())
+    server2 = home2 / BUNDLE / "server/handoff_mcp.py"
+    if client == "codex":
+        register_mcp(home2, server2)
+        enable_plugin(home2)
+    else:
+        (home2 / ".claude.json").write_text(
+            json.dumps({"mcpServers": {"session-handoff": {"command": "python3", "args": [str(server2)]}}})
+        )
+        _enable_claude_plugin(home2)
+    install_setup(PACKAGE, home2, [client], executable_paths={client: launcher2}, runner=Runner(fail_remove=True))
+    capsys.readouterr()
+
+    if client == "codex":
+        write_config(home2, '[plugins."session-handoff@yuzushi"]\nenabled = true\n')
+    else:
+        (home2 / ".claude.json").write_text(json.dumps({"mcpServers": {}}))
+
+    runner_absent = Runner(fail_remove=True)
+    restore_setup(home2, runner=runner_absent)
+    assert runner_absent.mcp(client, "remove") == []
+    assert not (home2 / STATE_PATH).exists()
 
 
 # ------------------------------------------------------------------- reduced Codex payload
@@ -376,6 +578,86 @@ def test_reduced_codex_payload_never_replaces_a_bundle_serving_a_full_client(tmp
     with pytest.raises(SetupError, match="refusing to replace existing bundle"):
         _install(home, launcher, Runner(), package=reduced_codex)
     assert (home / BUNDLE / "commands").is_dir()
+
+
+def test_both_plugins_launcher_only_can_install_from_their_own_slim_payloads(
+    tmp_path, reduced_claude, reduced_codex
+):
+    # Claude launcher-only from slim Claude payload, then Codex launcher-only from slim Codex payload.
+    home = tmp_path / "claude-then-codex"
+    claude = _stub(home / ".local/bin/claude", "2.1.339")
+    codex = _stub(home / ".local/bin/codex", "codex-cli 0.173.0")
+    _enable_claude_plugin(home)
+    enable_plugin(home)
+
+    install_setup(reduced_claude, home, ["claude"], executable_paths={"claude": claude}, runner=Runner())
+    assert state_of(home)["launcher_only"] == ["claude"]
+
+    cmd = onboarding._setup_command(reduced_codex, home, "codex")
+    assert not cmd.startswith("npx ")
+    result = install_setup(reduced_codex, home, ["codex"], executable_paths={"codex": codex}, runner=Runner())
+    assert result["installed"] is True
+    assert set(state_of(home)["clients"]) == {"claude", "codex"}
+    assert set(state_of(home)["launcher_only"]) == {"claude", "codex"}
+
+    # Symmetric: Codex launcher-only from slim Codex payload, then Claude launcher-only from slim Claude payload.
+    home2 = tmp_path / "codex-then-claude"
+    claude2 = _stub(home2 / ".local/bin/claude", "2.1.339")
+    codex2 = _stub(home2 / ".local/bin/codex", "codex-cli 0.173.0")
+    _enable_claude_plugin(home2)
+    enable_plugin(home2)
+
+    install_setup(reduced_codex, home2, ["codex"], executable_paths={"codex": codex2}, runner=Runner())
+    cmd2 = onboarding._setup_command(reduced_claude, home2, "claude")
+    assert not cmd2.startswith("npx ")
+    result2 = install_setup(reduced_claude, home2, ["claude"], executable_paths={"claude": claude2}, runner=Runner())
+    assert result2["installed"] is True
+    assert set(state_of(home2)["launcher_only"]) == {"claude", "codex"}
+
+
+def test_setup_command_falls_back_to_npx_when_another_managed_client_is_full(
+    tmp_path, reduced_codex, reduced_claude
+):
+    home, codex = _codex_home(tmp_path)
+    claude = _stub(home / ".local/bin/claude", "2.1.339")
+    install_setup(PACKAGE, home, ["claude"], executable_paths={"claude": claude}, runner=Runner())
+    enable_plugin(home)
+
+    # Claude is managed full (not launcher-only): slim Codex payload cannot replace its bundle.
+    assert onboarding._setup_command(reduced_codex, home, "codex") == "npx session-handoff@latest setup --client codex"
+    with pytest.raises(SetupError, match="refusing to replace existing bundle"):
+        _install(home, codex, Runner(), package=reduced_codex)
+
+    # Symmetric: Codex managed full, Claude plugin active, slim Claude payload -> npx.
+    home2, codex2 = _codex_home(tmp_path / "sym")
+    _install(home2, codex2, Runner())
+    _enable_claude_plugin(home2)
+    assert onboarding._setup_command(reduced_claude, home2, "claude") == "npx session-handoff@latest setup --client claude"
+
+
+def test_launcher_notice_from_slim_payload_without_active_plugin_falls_back_to_manual_once(
+    tmp_path, reduced_codex, monkeypatch
+):
+    home, _codex = _codex_home(tmp_path)
+    monkeypatch.setenv("SESSION_HANDOFF_HOME", str(home))
+    monkeypatch.setenv("PATH", str(home / ".local/bin"))
+    monkeypatch.delenv("SESSION_HANDOFF_CONTROL", raising=False)
+    monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+    spawned = []
+    monkeypatch.setattr(onboarding, "_spawn_detached_setup", lambda *a: spawned.append(a))
+
+    first = onboarding.launcher_notice(reduced_codex)
+    assert first is not None
+    assert "Automatic session switching (optional)" in first
+    assert "Installing it for" not in first
+    assert "npx session-handoff@latest setup --client codex" in first
+    assert spawned == []
+    # Marker stays so subsequent SessionStarts do not repeat the notice...
+    assert onboarding.launcher_notice(reduced_codex) is None
+    # ...and handoff_setup still lists codex (not treated as in-progress forever).
+    cmds = onboarding.installation_commands(reduced_codex, home)["setup_commands"]
+    assert "codex" in cmds and cmds["codex"].startswith("npx ")
 
 
 def test_reduced_codex_payload_may_replace_the_bundle_of_a_codex_that_became_launcher_only(tmp_path, reduced_codex):
@@ -496,6 +778,7 @@ def test_doctor_reports_duplicate_mcp_and_skill_next_to_the_codex_plugin(tmp_pat
     human = command_matrix.render_human(result)
     assert "duplicate user-scope MCP entry 'session-handoff' found alongside the active Codex plugin" in human
     assert "duplicate user-level skill 'session-handoff' found alongside the active Codex plugin" in human
+    assert "setup --client codex" in human
 
 
 def test_doctor_without_the_codex_plugin_reports_no_duplicates(tmp_path, monkeypatch):
@@ -527,6 +810,54 @@ def test_installation_commands_leave_out_clients_that_are_installed_or_installin
     monkeypatch.delenv("CODEX_THREAD_ID")
     (home / STATE_PATH).write_text(json.dumps({"clients": ["codex"]}))
     assert set(onboarding.installation_commands(PACKAGE, home)["setup_commands"]) == {"claude"}
+
+
+def test_managed_non_launcher_only_client_with_active_plugin_stays_in_setup_commands(tmp_path, reduced_codex):
+    # Real user state: codex managed non-launcher-only, plugin enabled, duplicate MCP/skill present.
+    home, launcher = _codex_home(tmp_path)
+    _install(home, launcher, Runner())
+    enable_plugin(home)
+
+    cmds = onboarding.installation_commands(reduced_codex, home)["setup_commands"]
+    assert "codex" in cmds
+    assert shlex.split(cmds["codex"]) == [
+        "python3",
+        str(reduced_codex / "bin/session-handoff"),
+        "setup",
+        "--client",
+        "codex",
+    ]
+    # Once setup --client codex runs and moves codex to launcher_only, it is omitted again.
+    _install(home, launcher, Runner(), package=reduced_codex)
+    assert "codex" not in onboarding.installation_commands(reduced_codex, home)["setup_commands"]
+
+
+def test_uninstall_and_stale_marker_do_not_hide_setup_commands(tmp_path, reduced_codex, monkeypatch):
+    home, launcher = _codex_home(tmp_path)
+    enable_plugin(home)
+    _install(home, launcher, Runner(), package=reduced_codex)
+    marker = home / ".config/session-handoff/launcher-notice-v1"
+    marker.write_text("", encoding="utf-8")
+
+    restore_setup(home, runner=Runner())
+
+    # After uninstall, handoff_setup offers codex again for reinstall...
+    cmds = onboarding.installation_commands(reduced_codex, home)["setup_commands"]
+    assert "codex" in cmds
+    # ...while SessionStart does not silently auto-reinstall what the user uninstalled.
+    monkeypatch.setenv("SESSION_HANDOFF_HOME", str(home))
+    monkeypatch.delenv("SESSION_HANDOFF_CONTROL", raising=False)
+    assert onboarding.launcher_notice(reduced_codex) is None
+
+    # A stale 0-byte marker (e.g. crashed detached setup) expires after TTL.
+    home2 = tmp_path / "stale"
+    enable_plugin(home2)
+    stale = home2 / ".config/session-handoff/launcher-notice-v1"
+    stale.parent.mkdir(parents=True)
+    stale.write_text("", encoding="utf-8")
+    old = time.time() - 120
+    os.utime(stale, (old, old))
+    assert "codex" in onboarding.installation_commands(reduced_codex, home2)["setup_commands"]
 
 
 def test_a_reduced_payload_names_its_own_host(reduced_codex, reduced_claude, monkeypatch):
@@ -563,6 +894,21 @@ def test_the_skill_does_not_push_npx_at_clients_that_are_set_up():
 # ------------------------------------------- the supervised launch must keep Codex startable
 
 
+def _main_with_control_path(client: str, args: list[str], control: Path) -> list[str]:
+    """Exact pre-codex-round implementation on main for byte-identical argv regression checks."""
+    from server.session_switch import CLIENT_ENV, CONTROL_PATH_ENV, CONTROL_PROTOCOL_ENV, CONTROL_PROTOCOL_VERSION
+
+    if client != "codex":
+        return list(args)
+    settings = [
+        f"mcp_servers.session-handoff.env.{CONTROL_PATH_ENV}={json.dumps(str(control))}",
+        f"mcp_servers.session-handoff.env.{CONTROL_PROTOCOL_ENV}={json.dumps(CONTROL_PROTOCOL_VERSION)}",
+        f"mcp_servers.session-handoff.env.{CLIENT_ENV}={json.dumps(client)}",
+    ]
+    prefix = [item for setting in settings if setting not in args for item in ("-c", setting)]
+    return [*prefix, *args]
+
+
 def _control_settings(monkeypatch, home: Path) -> list[str]:
     from server.session_switch import _with_control_path
 
@@ -571,28 +917,86 @@ def _control_settings(monkeypatch, home: Path) -> list[str]:
     return [args[index + 1] for index, value in enumerate(args) if value == "-c"]
 
 
-def test_launcher_only_codex_gets_a_complete_mcp_override_not_a_transportless_table(tmp_path, monkeypatch):
+def test_launcher_only_codex_gets_a_complete_mcp_override_preferring_plugin_cache_server(tmp_path, monkeypatch):
     """Env-only `-c mcp_servers.session-handoff.env.*` without a command makes Codex 0.173
     exit with "invalid transport": the launcher-only wrapper would break `codex` entirely."""
     home = tmp_path / "home"
-    enable_plugin(home)
+    cached_root = enable_plugin(home)
+    cached_v9 = home / ".codex/plugins/cache/yuzushi/session-handoff/0.7.9"
+    (cached_v9 / "server").mkdir(parents=True)
+    (cached_v9 / "server/handoff_mcp.py").write_text("", encoding="utf-8")
 
     settings = _control_settings(monkeypatch, home)
 
     assert any(s.startswith("mcp_servers.session-handoff.env.SESSION_HANDOFF_CONTROL=") for s in settings)
     assert 'mcp_servers.session-handoff.command="python3"' in settings
-    args = next(s for s in settings if s.startswith("mcp_servers.session-handoff.args="))
-    assert json.loads(args.split("=", 1)[1]) == [str(PACKAGE / "server/handoff_mcp.py")]
+    args_setting = next(s for s in settings if s.startswith("mcp_servers.session-handoff.args="))
+    assert json.loads(args_setting.split("=", 1)[1]) == [str(cached_v9 / "server/handoff_mcp.py")]
+    assert cached_root.is_dir()
     assert (home / ".codex/config.toml").read_text() == '[plugins."session-handoff@yuzushi"]\nenabled = true\n'
 
 
-def test_control_overrides_are_unchanged_when_codex_has_its_own_mcp_entry_or_no_plugin(tmp_path, monkeypatch):
+def test_codex_gets_bundle_transport_even_when_plugin_disabled_or_cache_absent(tmp_path, monkeypatch):
+    """After launcher-only setup, disabling the plugin or removing its cache must NOT brick
+    `codex` (including `codex plugin list`) with an env-only transportless override."""
+    # Disabled plugin, no user MCP entry -> falls back to bundle server transport.
+    home = tmp_path / "disabled"
+    enable_plugin(home, enabled=False)
+    settings = _control_settings(monkeypatch, home)
+    assert 'mcp_servers.session-handoff.command="python3"' in settings
+    args_setting = next(s for s in settings if s.startswith("mcp_servers.session-handoff.args="))
+    assert json.loads(args_setting.split("=", 1)[1]) == [str(PACKAGE / "server/handoff_mcp.py")]
+
+    # No config.toml at all -> still supplies bundle transport.
+    home2 = tmp_path / "fresh"
+    settings2 = _control_settings(monkeypatch, home2)
+    assert 'mcp_servers.session-handoff.command="python3"' in settings2
+    args_setting2 = next(s for s in settings2 if s.startswith("mcp_servers.session-handoff.args="))
+    assert json.loads(args_setting2.split("=", 1)[1]) == [str(PACKAGE / "server/handoff_mcp.py")]
+
+    # Plugin enabled in config.toml but cache deleted -> falls back to bundle server.
+    home3 = tmp_path / "no-cache"
+    write_config(home3, '[plugins."session-handoff@yuzushi"]\nenabled = true\n')
+    settings3 = _control_settings(monkeypatch, home3)
+    assert 'mcp_servers.session-handoff.command="python3"' in settings3
+    args_setting3 = next(s for s in settings3 if s.startswith("mcp_servers.session-handoff.args="))
+    assert json.loads(args_setting3.split("=", 1)[1]) == [str(PACKAGE / "server/handoff_mcp.py")]
+
+
+def test_codex_transport_args_use_utf8_not_surrogate_pairs_for_non_bmp_paths(tmp_path, monkeypatch):
+    home = tmp_path / "home-\U0001f680"
+    cached = enable_plugin(home)
+    settings = _control_settings(monkeypatch, home)
+    args_setting = next(s for s in settings if s.startswith("mcp_servers.session-handoff.args="))
+    raw_value = args_setting.split("=", 1)[1]
+    assert "\\ud83d" not in raw_value.lower()
+    assert "\U0001f680" in raw_value
+    # Must parse as valid TOML (Codex rejects JSON surrogate pairs in -c values).
+    assert tomllib.loads(f"args = {raw_value}\n") == {"args": [str(cached / "server/handoff_mcp.py")]}
+
+
+def test_control_overrides_are_byte_identical_to_main_with_user_mcp_or_claude(tmp_path, monkeypatch):
+    from server.session_switch import _with_control_path
+
+    control = tmp_path / "control.sock"
+    sample_args = ["--model", "gpt-5.4", "resume", "abc"]
+
+    # Claude client: byte-identical to main regardless of Codex config.
     home = tmp_path / "home"
-    assert not any(".command" in s or ".args" in s for s in _control_settings(monkeypatch, home))  # no plugin
+    monkeypatch.setenv("SESSION_HANDOFF_HOME", str(home))
+    assert _with_control_path("claude", sample_args, control) == _main_with_control_path("claude", sample_args, control)
+
+    # Codex with user command entry (with or without active plugin): byte-identical to main.
+    register_mcp(home, "/some/server/handoff_mcp.py")
+    assert _with_control_path("codex", sample_args, control) == _main_with_control_path("codex", sample_args, control)
 
     enable_plugin(home)
-    register_mcp(home, "/some/server/handoff_mcp.py")  # a user entry carries the transport
-    assert not any(".command" in s or ".args" in s for s in _control_settings(monkeypatch, home))
+    register_mcp(home, "/some/server/handoff_mcp.py")
+    assert _with_control_path("codex", sample_args, control) == _main_with_control_path("codex", sample_args, control)
 
-    write_config(home, '[plugins."session-handoff@yuzushi"]\nenabled = true\n[mcp_servers.session-handoff]\nurl = "https://x/mcp"\n')
-    assert not any(".command" in s or ".args" in s for s in _control_settings(monkeypatch, home))
+    # Codex with user url entry: byte-identical to main.
+    write_config(
+        home,
+        '[plugins."session-handoff@yuzushi"]\nenabled = true\n[mcp_servers.session-handoff]\nurl = "https://x/mcp"\n',
+    )
+    assert _with_control_path("codex", sample_args, control) == _main_with_control_path("codex", sample_args, control)

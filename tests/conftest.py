@@ -9,6 +9,8 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
-def _ambient_codex_home(monkeypatch):
-    """Fake homes in tests must not be redirected by the developer's CODEX_HOME."""
+def _ambient_codex_home(monkeypatch, tmp_path_factory):
+    """Tests must not read the developer's real CODEX_HOME, SESSION_HANDOFF_HOME or ~/.codex."""
     monkeypatch.delenv("CODEX_HOME", raising=False)
+    monkeypatch.delenv("SESSION_HANDOFF_HOME", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path_factory.getbasetemp()))
