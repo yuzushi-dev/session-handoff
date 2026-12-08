@@ -290,7 +290,7 @@ def test_npx_setup_uses_the_resolved_package_root(tmp_path, account_home_env):
 
     assert result.returncode == 0, result.stderr
     assert (tmp_path / "home/.codex/skills/session-handoff/SKILL.md").is_file()
-    assert (tmp_path / "home/.local/share/session-handoff/plugin/docs/CHANGELOG-0.7.8.md").is_file()
+    assert (tmp_path / "home/.local/share/session-handoff/plugin/docs/CHANGELOG-0.7.9.md").is_file()
     assert not (tmp_path / "home/.config/session-handoff/telemetry.json").exists()
 
 
@@ -461,7 +461,7 @@ def test_packed_tarball_runs_through_npx_setup(tmp_path, account_home_env):
     assert "package/.codex-plugin/plugin.json" in contents
     assert not any(path.startswith("package/hooks/__pycache__/") for path in contents)
     assert "package/docs/telemetry.md" in contents
-    assert "package/docs/CHANGELOG-0.7.8.md" in contents
+    assert "package/docs/CHANGELOG-0.7.9.md" in contents
     assert "package/server/migration_engine.py" in contents
 
     client_dir = tmp_path / "bin"

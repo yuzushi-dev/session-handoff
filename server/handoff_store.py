@@ -919,6 +919,51 @@ def list_records(
     raise HandoffStoreError("corrupt central catalog")
 
 
+_GITIGNORE_MAX_BYTES = 1 << 20
+_gitignore_checked: set[tuple[str, str]] = set()
+
+
+def _gitignore_pattern(line: str) -> tuple[bool, str] | None:
+    """Return (negated, normalized path) for a plain gitignore line, else None."""
+    text = line.rstrip("\r\n").rstrip(" \t")
+    if not text or text.startswith("#") or "\\" in text: return None
+    negated = text.startswith("!")
+    if negated: text = text[1:]
+    for suffix in ("/**", "/*"):
+        if text.endswith(suffix): text = text[: -len(suffix)]; break
+    return negated, text.strip("/")
+
+
+def ensure_gitignored(workspace: Path, relative: str) -> None:
+    """Append `<relative>/` to an existing workspace .gitignore unless already ignored or negated.
+
+    Best effort: never raises, creates no .gitignore, spawns no process, checks once per process and folder.
+    """
+    try:
+        root = Path(workspace).resolve(); target = relative.strip("/")
+        if not target or ".." in target.split("/") or (str(root), target) in _gitignore_checked: return
+        _gitignore_checked.add((str(root), target))
+        link = root / ".gitignore"
+        real = link.resolve()
+        if link.is_symlink():
+            try: real.relative_to(root)
+            except ValueError: return
+        if not real.is_file() or real.stat().st_size > _GITIGNORE_MAX_BYTES: return
+        data = real.read_bytes(); text = data.decode("utf-8")
+        for line in text.splitlines():
+            parsed = _gitignore_pattern(line)
+            if parsed is None: continue
+            negated, pattern = parsed
+            if negated:
+                if pattern == target: return
+            elif pattern and (pattern == target or target.startswith(pattern + "/")): return
+        entry = ("/" + target if "/" not in target else target) + "/"
+        with open(real, "ab") as stream:
+            stream.write((b"" if not data or data.endswith(b"\n") else b"\n") + b"# session-handoff local state\n" + entry.encode() + b"\n")
+    except (OSError, ValueError):
+        return
+
+
 def export_record(ref: str, workspace: str, directory: str) -> dict[str, Any]:
     record = read_record(ref, workspace)
     root = Path(workspace).expanduser().resolve()
@@ -933,6 +978,7 @@ def export_record(ref: str, workspace: str, directory: str) -> dict[str, Any]:
         if destination.exists():
             if not destination.is_dir() or {p.name for p in destination.iterdir()} != {"document.md", "manifest.json"}: raise HandoffStoreError("export destination conflicts")
             if _read(destination / "document.md", MAX_DOCUMENT_BYTES) != record["content"].encode() or _read(destination / "manifest.json", MAX_MANIFEST_BYTES) != json.dumps(record["manifest"], separators=(",", ":")).encode(): raise HandoffStoreError("export destination conflicts")
+            ensure_gitignored(root, destination.relative_to(root).as_posix())
             return {"directory": str(destination), "ref": ref, "idempotent": True}
         staging = destination.parent / ("." + destination.name + ".staging." + secrets.token_hex(8)); _mkdir(staging)
         try:
@@ -950,6 +996,7 @@ def export_record(ref: str, workspace: str, directory: str) -> dict[str, Any]:
         finally:
             try: _remove_staging(staging)
             except FileNotFoundError: pass
+    ensure_gitignored(root, destination.relative_to(root).as_posix())
     return {"directory": str(destination), "ref": ref, "idempotent": False}
 
 
