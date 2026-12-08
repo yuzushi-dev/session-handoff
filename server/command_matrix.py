@@ -16,19 +16,16 @@ from urllib.request import urlopen
 
 try:
     from . import handoff_store
-    from .claude_plugin import (
-        claude_config_dir,
-        has_user_mcp_entry,
-        plugin_active,
-    )
+    from . import claude_plugin, codex_plugin
+    from .claude_plugin import claude_config_dir
+    from .codex_plugin import codex_home
     from .compatibility import LIVE_CASE_REQUIREMENTS, content_hash, normalize_version
 except ImportError:  # Direct `python server/command_matrix.py` invocation.
     import handoff_store
-    from claude_plugin import (
-        claude_config_dir,
-        has_user_mcp_entry,
-        plugin_active,
-    )
+    import claude_plugin
+    import codex_plugin
+    from claude_plugin import claude_config_dir
+    from codex_plugin import codex_home
     from compatibility import LIVE_CASE_REQUIREMENTS, content_hash, normalize_version
 
 
@@ -381,7 +378,7 @@ def probe_command_matrix(
             if client == "claude":
                 skill_path = claude_config_dir(root) / "skills/session-handoff/SKILL.md"
             else:
-                skill_path = root / ".codex/skills/session-handoff/SKILL.md"
+                skill_path = codex_home(root) / "skills/session-handoff/SKILL.md"
             try:
                 skill = skill_path.read_text(encoding="utf-8")
             except OSError:
@@ -396,8 +393,11 @@ def probe_command_matrix(
                 )
             )
             managed_client = client in managed
-            # An installed Claude plugin supplies the skill and the MCP server.
-            plugin = client == "claude" and plugin_active(root)
+            # An enabled plugin supplies the skill and the MCP server.
+            plugin_module = claude_plugin if client == "claude" else codex_plugin
+            plugin = plugin_module.plugin_active(root)
+            # A user-level copy next to the plugin registers every tool twice.
+            duplicate_skill = plugin and skill_path.is_file()
             skill_ready = skill_ready or plugin
             launcher_value = launchers.get(client)
             launcher_path = Path(launcher_value) if isinstance(launcher_value, str) else None
@@ -415,9 +415,11 @@ def probe_command_matrix(
             if client == "codex":
                 mcp_args.append("--json")
             if plugin:
-                # Read user-level mcpServers directly from <config dir>/.claude.json
-                # so a project .mcp.json never triggers a false duplicate warning.
-                user_mcp_present = has_user_mcp_entry(root)
+                # Read the user-level entry directly (Claude: top-level mcpServers of
+                # <config dir>/.claude.json, so a project .mcp.json never triggers a
+                # false duplicate warning; Codex: [mcp_servers.session-handoff] of
+                # config.toml) instead of asking the client.
+                user_mcp_present = plugin_module.has_user_mcp_entry(root)
                 mcp_ready = True
                 duplicate_mcp = user_mcp_present
             else:
@@ -449,12 +451,19 @@ def probe_command_matrix(
                     "plugin is active; project or local settings that disable the plugin "
                     "cannot be detected at setup time"
                 )
+            elif client == "codex" and client in launcher_only:
+                notes.append(
+                    "user-level MCP server and skill were omitted or removed because the "
+                    "Codex plugin is enabled; a plugin disabled elsewhere than in "
+                    "config.toml cannot be detected at setup time"
+                )
             status = {
                 "managed": managed_client,
                 "skill": skill_ready,
                 "launcher": launcher_ready,
                 "mcp": mcp_ready,
                 "duplicate_mcp": duplicate_mcp,
+                "duplicate_skill": duplicate_skill,
                 "executable": version_ready,
                 "version": version,
                 "version_output": version_output,
@@ -463,6 +472,14 @@ def probe_command_matrix(
                 "launcher_status": launcher_status,
                 "plugin": plugin,
             }
+            if duplicate_mcp or duplicate_skill:
+                try:
+                    from . import onboarding
+                except ImportError:
+                    import onboarding
+                status["duplicate_remediation"] = onboarding._setup_command(
+                    PACKAGE_ROOT, root, client
+                )
             if notes:
                 status["notes"] = notes
             status["ready"] = all(
@@ -584,9 +601,18 @@ def render_human(result: dict[str, Any]) -> str:
             f"version={status['version'] or 'unknown'}; launcher={status['launcher_status']}; "
             f"certification={status['certification']}"
         )
+        remediation = status.get("duplicate_remediation") or shlex.join(
+            ["python3", str(PACKAGE_ROOT / "bin/session-handoff"), "setup", "--client", client]
+        )
         if status.get("duplicate_mcp"):
             lines.append(
-                "  warning: duplicate user-scope MCP entry 'session-handoff' found alongside the active Claude plugin"
+                f"  warning: duplicate user-scope MCP entry 'session-handoff' found alongside the active {client.capitalize()} plugin"
+                f" — run: {remediation}"
+            )
+        if status.get("duplicate_skill"):
+            lines.append(
+                f"  warning: duplicate user-level skill 'session-handoff' found alongside the active {client.capitalize()} plugin"
+                f" — run: {remediation}"
             )
         for note in status.get("notes", []):
             lines.append(f"  note: {note}")

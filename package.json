@@ -1,11 +1,12 @@
 {
   "name": "session-handoff",
-  "version": "0.7.7",
+  "version": "0.7.8",
   "description": "Create handoffs and migrate sessions between Claude Code and Codex.",
   "license": "MIT",
   "bin": {
     "session-handoff": "bin/session-handoff"
   },
+  "sessionHandoffPayload": "claude",
   "files": [
     ".claude-plugin/plugin.json",
     ".mcp.json",
@@ -23,6 +24,7 @@
     "server/claude_plugin.py",
     "server/codex_app_server.py",
     "server/codex_context.py",
+    "server/codex_plugin.py",
     "server/command_matrix.py",
     "server/compact_advisor.py",
     "server/compaction_scoring.py",

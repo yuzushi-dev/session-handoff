@@ -31,6 +31,11 @@ def _claude_json_path(home: Path) -> Path:
     return home / ".claude.json"
 
 
+def config_path(home: Path) -> Path:
+    """Return the path to ``.claude.json`` for user-scope MCP entries."""
+    return _claude_json_path(home)
+
+
 def plugin_active(home: Path) -> bool:
     """True when the user-scope Claude plugin ``session-handoff@<marketplace>`` is active.
 
@@ -70,6 +75,17 @@ def has_user_mcp_entry(home: Path) -> bool:
     document = _load_json(path)
     servers = document.get("mcpServers")
     return isinstance(servers, dict) and servers.get(MCP_NAME) is not None
+
+
+def user_mcp_entry(home: Path) -> dict | None:
+    """Return a copy of user-scope ``mcpServers.session-handoff`` if present."""
+    path = _claude_json_path(home)
+    if not path.is_file():
+        return None
+    document = _load_json(path)
+    servers = document.get("mcpServers")
+    entry = servers.get(MCP_NAME) if isinstance(servers, dict) else None
+    return dict(entry) if isinstance(entry, dict) else None
 
 
 def user_mcp_state(home: Path, server: Path) -> str:

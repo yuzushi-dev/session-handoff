@@ -30,9 +30,10 @@ def _central_list_limit(value: str) -> int:
     return limit
 
 from server.session_switch import SessionSupervisor, _python_cli_command, _telemetry_notice
-from server.setup import SetupError, clear_installation_id, ensure_installation_id, install_setup, lifecycle_registered, mark_lifecycle_registered, render_plan, restore_setup, setup_plan
+from server.setup import SetupError, clear_installation_id, ensure_installation_id, install_setup, launcher_outside_home, lifecycle_registered, mark_lifecycle_registered, render_plan, restore_setup, setup_plan
 from server.command_matrix import main as doctor_main
 from server import checkpoint, handoff_store
+from server.onboarding import is_account_home
 import server.telemetry as telemetry
 
 
@@ -222,13 +223,24 @@ def _setup(argv: list[str]) -> int:
         help="Only configure one client; repeat to configure both.",
     )
     parser.add_argument("-y", "--yes", action="store_true", help="Skip the confirmation prompt.")
+    parser.add_argument(
+        "--launcher",
+        metavar="PATH",
+        help="Wrap this client executable instead of the one found on PATH (needs one --client).",
+    )
     args = parser.parse_args(argv)
 
     requested = args.client or ["codex", "claude"]
+    if args.launcher is not None and len(set(requested)) != 1:
+        print("--launcher needs exactly one --client", file=sys.stderr)
+        return 2
+    if args.launcher is not None and not (os.path.isabs(args.launcher) and os.path.isfile(args.launcher)):
+        print(f"--launcher must be the absolute path of an existing file: {args.launcher}", file=sys.stderr)
+        return 2
     executable_paths: dict[str, Path] = {}
     missing: list[str] = []
     for client in dict.fromkeys(requested):
-        executable = shutil.which(client)
+        executable = args.launcher if args.launcher is not None else shutil.which(client)
         if executable:
             executable_paths[client] = Path(executable)
         else:
@@ -246,6 +258,26 @@ def _setup(argv: list[str]) -> int:
     except telemetry.TelemetryConfigError as exc:
         print(f"Setup failed: {exc}", file=sys.stderr)
         return 1
+    if args.yes and args.launcher is None and not is_account_home(home):
+        # A foreign home (temporary HOME, SESSION_HANDOFF_HOME other than $HOME, no passwd
+        # entry) must not rewrite launchers it does not own: unattended setup there wraps
+        # only launchers found inside it; anything else needs confirmation or an explicit path.
+        outside = {
+            client: offending
+            for client, path in executable_paths.items()
+            if (offending := launcher_outside_home(home, path)) is not None
+        }
+        if outside:
+            for client, offending in outside.items():
+                path = executable_paths[client]
+                where = "it is" if offending == path else f"{offending} is"
+                print(
+                    f"Refusing to wrap {path} without confirmation: {where} outside {home}, and this run "
+                    "is not using the account's own home ($HOME and SESSION_HANDOFF_HOME must both be it). "
+                    f"Run setup without --yes, or pass --client {client} --launcher PATH.",
+                    file=sys.stderr,
+                )
+            return 2
     package_root = PACKAGE_ROOT
     plan = setup_plan(package_root, home, list(executable_paths), executable_paths=executable_paths)
     print(render_plan(plan))
