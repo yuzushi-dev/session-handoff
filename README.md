@@ -111,8 +111,8 @@ npx session-handoff@latest setup
 
 Add `--client claude` or `--client codex` to select one client, and `--yes` for non-interactive
 setup (it still does not grant telemetry consent). With npm, setup also registers the MCP server
-and copies the skill. If you run it while the plugin is enabled, `doctor` reports
-`duplicate_mcp` or `duplicate_skill`. Restart your terminal and client afterward.
+and copies the skill; with the plugin already enabled it only wraps the launcher (see below).
+Restart your terminal and client afterward.
 `--client NAME --launcher PATH` wraps that executable instead of the one found on PATH. When
 `HOME` or `SESSION_HANDOFF_HOME` is not your account's home directory, `--yes` refuses a launcher
 found outside that home: pass it with `--launcher`, or run setup without `--yes`.
@@ -236,7 +236,7 @@ which client versions have been verified, receipt generation, and remaining chec
 payloads, built by `scripts/build_claude_payload.py` and `scripts/build_codex_payload.py` from an
 explicit allowlist of tracked files, live on the branches `claude-plugin` and `codex-plugin`,
 one commit per version, tagged `claude-v<version>` and `codex-v<version>`. The marketplace pins
-those tags. The Codex payload is smaller and has no README or MCP App HTML. In the Claude payload
+those tags. Neither payload ships the MCP App HTML, and the Codex payload has no README. In the Claude payload
 the README's relative links point to the tagged GitHub tree.
 
 </details>
