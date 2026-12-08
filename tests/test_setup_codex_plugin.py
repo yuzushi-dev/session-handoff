@@ -1195,8 +1195,37 @@ def test_codex_unreadable_toml_1_1_with_plugin_table_warns_switching_is_off(tmp_
     assert _with_control_path("codex", sample, control) == sample
     err = capsys.readouterr().err
     assert "supervised session switching is off" in err
+    assert "if the session-handoff plugin is enabled" in err
     assert "tomllib" in err
     assert str(home1 / ".codex/config.toml") in err
+
+    # G2: TOML 1.1 with the plugin table set to enabled = false -> unchanged argv, no warning.
+    home_disabled = tmp_path / "toml11-plugin-disabled"
+    enable_plugin(home_disabled, enabled=False)
+    write_config(
+        home_disabled,
+        '[plugins."session-handoff@yuzushi"]\nenabled = false\n'
+        '[mcp_servers.other]\ncommand = "foo"\nenv = {\n  A = "1",\n}\n',
+    )
+    assert codex_plugin.read_config(home_disabled) == (None, "unreadable")
+    monkeypatch.setenv("SESSION_HANDOFF_HOME", str(home_disabled))
+    capsys.readouterr()
+    assert _with_control_path("codex", sample, control) == sample
+    assert "supervised session switching is off" not in capsys.readouterr().err
+
+    # G2: TOML 1.1 with the plugin enabled but no plugin cache -> unchanged argv, conditional warning.
+    home_nocache = tmp_path / "toml11-plugin-no-cache"
+    write_config(
+        home_nocache,
+        '[plugins."session-handoff@yuzushi"]\nenabled = true\n'
+        '[mcp_servers.other]\ncommand = "foo"\nenv = {\n  A = "1",\n}\n',
+    )
+    assert not (home_nocache / ".codex/plugins/cache").exists()
+    monkeypatch.setenv("SESSION_HANDOFF_HOME", str(home_nocache))
+    capsys.readouterr()
+    assert _with_control_path("codex", sample, control) == sample
+    err = capsys.readouterr().err
+    assert "if the session-handoff plugin is enabled, supervised session switching is off" in err
 
     # TOML 1.1 with plugin table AND user MCP transport -> env-only override, no switching-off warning.
     home2 = tmp_path / "toml11-plugin-and-user"

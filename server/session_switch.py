@@ -742,9 +742,10 @@ def _codex_mcp_override() -> tuple[str, Path | None]:
         try:
             if codex_plugin.config_text_has_plugin_table(home):
                 print(
-                    f"session-handoff: supervised session switching is off for this launch: "
-                    f"cannot parse {codex_plugin.config_path(home)} with tomllib (for example, "
-                    "TOML 1.1 syntax), so the plugin MCP server override cannot be injected safely",
+                    "session-handoff: if the session-handoff plugin is enabled, supervised session "
+                    f"switching is off for this launch because {codex_plugin.config_path(home)} cannot "
+                    "be parsed with tomllib (for example, TOML 1.1 syntax), so the plugin MCP server "
+                    "override cannot be injected safely",
                     file=sys.stderr,
                 )
         except Exception:

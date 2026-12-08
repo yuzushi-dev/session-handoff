@@ -342,7 +342,7 @@ def read_config(home: Path | None) -> tuple[dict[str, Any] | None, str]:
 
 
 def _parse_semver(name: str) -> tuple[int, int, int, int, tuple[tuple[int, int | str], ...]] | None:
-    match = _SEMVER_DIR.match(name)
+    match = _SEMVER_DIR.fullmatch(name)
     if not match:
         return None
     major, minor, patch, pre, _build = match.groups()
@@ -372,7 +372,7 @@ def _compare_version_names(a: str, b: str) -> int:
 
 def _is_valid_version_name(name: str) -> bool:
     """Match Codex 0.173's plugin version name check (ASCII letters/digits and `.`, `+`, `_`, `-`)."""
-    return bool(name) and name not in {".", ".."} and _VERSION_DIR.match(name) is not None
+    return bool(name) and name not in {".", ".."} and _VERSION_DIR.fullmatch(name) is not None
 
 
 def _cached_plugin_server(home: Path | None, marketplace: str) -> Path | None:
@@ -672,13 +672,26 @@ class _TomlTransportScanner:
         return False
 
 
+    def _at_false_literal(self) -> bool:
+        if not self.text.startswith("false", self.pos):
+            return False
+        end = self.pos + len("false")
+        return end >= self.length or self.text[end] in " \t\r\n#"
+
     def has_plugin_table(self) -> bool:
+        """True when a ``[plugins."session-handoff@..."]`` header exists without ``enabled = false``."""
+        in_table = False
+        disabled = False
         while self.pos < self.length:
             self._skip_blank()
             if self.pos >= self.length:
-                return False
+                break
             ch = self._peek()
             if ch == "[":
+                if in_table and not disabled:
+                    return True
+                in_table = False
+                disabled = False
                 is_array = self.text.startswith("[[", self.pos)
                 self.pos += 2 if is_array else 1
                 path = self._read_key_path()
@@ -692,7 +705,7 @@ class _TomlTransportScanner:
                     and path[1].startswith(f"{PLUGIN_NAME}@")
                     and len(path[1]) > len(PLUGIN_NAME) + 1
                 ):
-                    return True
+                    in_table = True
                 self._skip_to_next_line()
                 continue
             key_path = self._read_key_path()
@@ -705,6 +718,8 @@ class _TomlTransportScanner:
                 continue
             self.pos += 1
             self._skip_inline()
+            if in_table and key_path == ["enabled"] and self._at_false_literal():
+                disabled = True
             self._skip_value()
             self._skip_inline()
             self._skip_comment()
@@ -712,7 +727,7 @@ class _TomlTransportScanner:
                 self.pos += 1
             if self._peek() == "\n":
                 self.pos += 1
-        return False
+        return in_table and not disabled
 
 
 def text_has_user_mcp_transport(text: str) -> bool:
@@ -730,12 +745,12 @@ def config_text_has_user_mcp_transport(home: Path | None) -> bool:
 
 
 def text_has_plugin_table(text: str) -> bool:
-    """Textual fallback for a ``[plugins."session-handoff@<marketplace>"]`` table header."""
+    """Textual fallback for a ``[plugins."session-handoff@<marketplace>"]`` table header not set to ``enabled = false``."""
     return _TomlTransportScanner(text).has_plugin_table()
 
 
 def config_text_has_plugin_table(home: Path | None) -> bool:
-    """True when ``config.toml`` textually defines a ``[plugins."session-handoff@..."]`` table."""
+    """True when ``config.toml`` textually defines a ``[plugins."session-handoff@..."]`` table not set to ``enabled = false``."""
     try:
         text = _config_path(home).read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):

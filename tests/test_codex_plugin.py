@@ -416,6 +416,26 @@ def test_active_plugin_server_ignores_invalid_codex_version_directory_names(tmp_
     assert plugin_active(home2) is False
 
 
+def test_active_plugin_server_rejects_version_directory_with_trailing_newline(tmp_path):
+    """G1: `$` with `.match` accepted `0.7.9\\n`; Codex 0.173 rejects it and picks `0.7.8`."""
+    from server.codex_plugin import _parse_semver
+
+    home = tmp_path / "newline"
+    write_config(home, '[plugins."session-handoff@mp"]\nenabled = true\n')
+    v78 = cache_plugin(home, marketplace="mp", version="0.7.8")
+    cache_plugin(home, marketplace="mp", version="0.7.9\n")
+    assert active_plugin_server(home) == v78 / "server/handoff_mcp.py"
+    assert _parse_semver("0.7.9\n") is None
+    assert _parse_semver("0.7.9") is not None
+
+    # Only the newline directory exists -> plugin inactive.
+    home2 = tmp_path / "newline_only"
+    write_config(home2, '[plugins."session-handoff@mp"]\nenabled = true\n')
+    cache_plugin(home2, marketplace="mp", version="0.7.9\n")
+    assert active_plugin_server(home2) is None
+    assert plugin_active(home2) is False
+
+
 def test_text_has_plugin_table_detects_plugin_headers_and_ignores_false_positives():
     assert text_has_plugin_table('[plugins."session-handoff@yuzushi"]\nenabled = true\n') is True
     assert text_has_plugin_table("[plugins.'session-handoff@mp']\n") is True
@@ -426,6 +446,16 @@ def test_text_has_plugin_table_detects_plugin_headers_and_ignores_false_positive
     assert text_has_plugin_table('# [plugins."session-handoff@yuzushi"]\n') is False
     assert text_has_plugin_table('desc = """\n[plugins."session-handoff@yuzushi"]\n"""\n') is False
     assert text_has_plugin_table('[plugins."session-handoff@"]\n') is False
+    # G2: a table disabled with `enabled = false` does not count; another enabled one still does.
+    assert text_has_plugin_table('[plugins."session-handoff@yuzushi"]\nenabled = false\n') is False
+    assert text_has_plugin_table(
+        '[plugins."session-handoff@yuzushi"]\nenabled = false # off\n[mcp_servers.other]\nenv = {\n  A = "1",\n}\n'
+    ) is False
+    assert text_has_plugin_table(
+        '[plugins."session-handoff@a"]\nenabled = false\n[plugins."session-handoff@b"]\nenabled = true\n'
+    ) is True
+    assert text_has_plugin_table('[plugins."session-handoff@yuzushi"]\nenabled = falsey\n') is True
+    assert text_has_plugin_table('[plugins."session-handoff@yuzushi"]\nx.enabled = false\n') is True
 
 
 def test_text_has_user_mcp_transport_handles_toml_1_1_and_ignores_false_positives():
