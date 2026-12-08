@@ -481,6 +481,7 @@ def _create(arguments: dict[str, Any]) -> dict[str, Any]:
         )
     except OSError:
         raise
+    if path.relative_to(root).parts[:-1][:1] == ("handoffs",): handoff_store.ensure_gitignored(root, "handoffs")
     result = {
         "path": _relative(root, path),
         "valid": True,

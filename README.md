@@ -8,7 +8,7 @@
 
 For the native Hermes Agent edition, see [Hermes Handoff](https://github.com/yuzushi-dev/hermes-handoff). This repository is the Claude Code/Codex edition.
 
-[![HOL Guard Score](https://img.shields.io/badge/HOL%20Guard%20Score-100%2F100-brightgreen)](https://github.com/yuzushi-dev/session-handoff/actions/workflows/hol-plugin-scanner.yml)
+[![HOL Guard Score](https://img.shields.io/badge/HOL%20Guard%20Score-98%2F100-brightgreen)](https://github.com/yuzushi-dev/session-handoff/actions/workflows/hol-plugin-scanner.yml)
 [![HOL Plugin Scanner](https://github.com/yuzushi-dev/session-handoff/actions/workflows/hol-plugin-scanner.yml/badge.svg?branch=main)](https://github.com/yuzushi-dev/session-handoff/actions/workflows/hol-plugin-scanner.yml)
 
 **Handoff and migration plugin for Claude Code and Codex. Start a clean session with your decisions and pending work carried over, or migrate the supported portable conversation history to the other client instead.**
@@ -157,7 +157,7 @@ PreCompact hook ──► local recovery checkpoint (redacted, pointer-only rein
 The managed bundle carries `hooks/`, `server/` (MCP server and migration engine), `skills/`,
 `bin/`, and `commands/`, copied once into a persistent per-user location by setup.
 
-Release notes: [docs/CHANGELOG-0.7.8.md](docs/CHANGELOG-0.7.8.md).
+Release notes: [docs/CHANGELOG-0.7.9.md](docs/CHANGELOG-0.7.9.md).
 
 ---
 

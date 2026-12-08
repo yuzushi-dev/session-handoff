@@ -42,7 +42,7 @@ BUNDLE_ENTRIES = (
     "hooks",
     "types",
     "docs/telemetry.md",
-    "docs/CHANGELOG-0.7.8.md",
+    "docs/CHANGELOG-0.7.9.md",
     "docs/compatibility.md",
     "docs/compatibility-openai-mcp-apps.md",
     "requirements-codex-app-server.txt",
