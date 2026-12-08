@@ -1,6 +1,6 @@
 <p align="center">
 
-  <img src="assets/session-handoff-mark.png" alt="session-handoff logo" width="96">
+  <img src="https://raw.githubusercontent.com/yuzushi-dev/session-handoff/v0.7.9/assets/session-handoff-mark.png" alt="session-handoff logo" width="96">
 
 </p>
 
@@ -15,7 +15,7 @@ For the native Hermes Agent edition, see [Hermes Handoff](https://github.com/yuz
 
 <p align="center">
   <a href="https://raw.githubusercontent.com/yuzushi-dev/session-handoff/main/session-handoff-promo.mp4">
-    <img src="session-handoff-promo.gif" alt="Session Handoff demo: validated handoff and native migration" width="960">
+    <img src="https://raw.githubusercontent.com/yuzushi-dev/session-handoff/v0.7.9/session-handoff-promo.gif" alt="Session Handoff demo: validated handoff and native migration" width="960">
   </a>
 </p>
 
@@ -89,9 +89,10 @@ codex plugin add session-handoff@yuzushi
 ```
 
 Start a new session with the plugin and its hooks enabled in a client that supports plugin
-hooks, and approve the hook trust request if prompted. In the tested clients (Claude Code
-2.1.263 and Codex 0.153.4), the first session installs automatic session switching for that
-client on its own, in the background, and a notice confirms it; restart your terminal afterward
+hooks, and approve the hook trust request if prompted. The first session installs only the
+automatic session-switching launcher for that client, in the background, and a notice confirms
+it. The MCP server and the skill come from the plugin itself, so setup registers and copies
+neither; restart your terminal afterward
 and launch `claude` or `codex` from it for supervision to take effect. Use the manual command the
 notice shows to also enable switching for your other client. Telemetry is a separate, one-time
 choice — reply in chat with exactly `session-handoff telemetry yes` or `session-handoff telemetry
@@ -101,14 +102,17 @@ show plugin hooks, ask "Show session-handoff setup and telemetry commands" — t
 path to look up. Supervision covers `claude`/`codex` CLI processes, not a desktop app or IDE
 session. Setup itself never enables telemetry, and running it again is safe.
 
-Install with npm instead if you'd rather not use the marketplace (also needs Python 3.10+):
+Choose one install path, not both. Install with npm instead of the plugin if you'd rather not
+use the marketplace (also needs Python 3.10+):
 
 ```bash
 npx session-handoff@latest setup
 ```
 
 Add `--client claude` or `--client codex` to select one client, and `--yes` for non-interactive
-setup (it still does not grant telemetry consent). Restart your terminal and client afterward.
+setup (it still does not grant telemetry consent). With npm, setup also registers the MCP server
+and copies the skill; with the plugin already enabled it only wraps the launcher (see below).
+Restart your terminal and client afterward.
 `--client NAME --launcher PATH` wraps that executable instead of the one found on PATH. When
 `HOME` or `SESSION_HANDOFF_HOME` is not your account's home directory, `--yes` refuses a launcher
 found outside that home: pass it with `--launcher`, or run setup without `--yes`.
@@ -125,13 +129,14 @@ checkpoint before compaction and reinjects only a pointer to it — recovery evi
 semantic handoff.
 - **Codex thread status, read-only.** `codex_thread_status` uses only the host-bound thread on
   that call; unsupported fields stay unavailable. The MCP App is optional, and the text result
-  remains available in Codex CLI.
+  remains available in Codex CLI. The Codex plugin payload leaves out the MCP App HTML
+  (`assets/openai/read-only.html`); `codex_thread_status` works without it.
 - **Secrets redacted before storage.** The MCP server redacts common credential forms in every
 handoff, on top of the model being told never to copy secrets into one.
 - **Doctor without spending a turn.** `session-handoff doctor --human` reports client and
 central-store readiness without starting a model session.
 - **Telemetry off until you say yes.** No collection happens without an explicit choice; see
-[docs/telemetry.md](docs/telemetry.md) for the full inventory and controls.
+[docs/telemetry.md](https://github.com/yuzushi-dev/session-handoff/blob/v0.7.9/docs/telemetry.md) for the full inventory and controls.
   Explicit consent v3 includes a random per-home ID for registration, daily/version
   observations, and successful managed uninstalls; the registry retains first/last
   observation and last version while the service operates. Existing v1/v2 consent
@@ -157,7 +162,7 @@ PreCompact hook ──► local recovery checkpoint (redacted, pointer-only rein
 The managed bundle carries `hooks/`, `server/` (MCP server and migration engine), `skills/`,
 `bin/`, and `commands/`, copied once into a persistent per-user location by setup.
 
-Release notes: [docs/CHANGELOG-0.7.9.md](docs/CHANGELOG-0.7.9.md).
+Release notes: [docs/CHANGELOG-0.7.9.md](https://github.com/yuzushi-dev/session-handoff/blob/v0.7.9/docs/CHANGELOG-0.7.9.md).
 
 ---
 
@@ -186,6 +191,13 @@ immutable record outside the workspace and returns its `handoff://<project-uuid>
 reference. If the MCP server is unavailable, use the explicit legacy fallback
 `handoff_create(path="handoffs/next.md", workspace=...)`; that is the mode that writes a
 workspace file.
+
+When `handoff_export` creates a folder in the workspace, or a legacy `handoff_create(path=...)`
+writes into the root `handoffs/` folder, session-handoff appends that folder to the workspace
+`.gitignore` under a `# session-handoff local state` comment. This happens only if a `.gitignore`
+already exists and does not already ignore the folder; none is ever created. Legacy `path`
+writes never ignore any other folder, and folder names containing control characters,
+`* ? [ ] \ ! #`, edge spaces or `.`/`..` segments are skipped. A failure never blocks the export.
 
 </details>
 
@@ -217,8 +229,15 @@ The default doctor output is machine-readable JSON. `--human` adds a compact rea
 of client readiness plus central data/state/catalog health; an absent store is reported
 separately from an unsafe or corrupt one. Doctor does not create or repair the store.
 Local readiness and compatibility evidence are separate: an installed client with no matching
-live evidence remains unverified. See the [compatibility matrix](docs/compatibility.md) for
-tested combinations, receipt generation, and remaining checks.
+live evidence remains unverified. See the [compatibility matrix](https://github.com/yuzushi-dev/session-handoff/blob/v0.7.9/docs/compatibility.md) for
+which client versions have been verified, receipt generation, and remaining checks.
+
+**Plugin channel.** The marketplace does not install this repository's main branch. Two generated
+payloads, built by `scripts/build_claude_payload.py` and `scripts/build_codex_payload.py` from an
+explicit allowlist of tracked files, live on the branches `claude-plugin` and `codex-plugin`,
+one commit per version, tagged `claude-v<version>` and `codex-v<version>`. The marketplace pins
+those tags. Neither payload ships the MCP App HTML, and the Codex payload has no README. In the Claude payload
+the README's relative links point to the tagged GitHub tree.
 
 </details>
 
@@ -238,9 +257,13 @@ then resume manually with the saved original client executable; the launcher pre
 handoff and diagnoses an uncertain launch instead of opening another destination.
 
 Run the setup command for the client you want to configure, or both commands for both clients.
-The client executable must already be on `PATH`. Setup installs a persistent user-scoped bundle,
-registers the MCP server and skill, and saves the original launcher as
-`*.session-handoff-original` before wrapping it.
+The client executable must already be on `PATH`. Without the plugin (the npm path), setup installs
+a persistent user-scoped bundle, registers the MCP server and skill, and saves the original
+launcher as `*.session-handoff-original` before wrapping it. With the client's plugin enabled,
+setup is launcher-only (state `launcher_only`): it wraps the launcher the same way but runs no
+`mcp add` and copies no skill, and it removes an earlier MCP entry or skill copy only when
+session-handoff itself created it. `doctor` flags a leftover duplicate as `duplicate_mcp` or
+`duplicate_skill`.
 
 Without chat hooks, run the returned `telemetry enable` command in a terminal to review the
 consent prompt. If a choice is already pending, it prints the Python commands to answer yes or
