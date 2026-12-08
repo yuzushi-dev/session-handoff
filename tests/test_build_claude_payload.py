@@ -1,3 +1,4 @@
+import re
 import importlib.util
 import json
 import shutil
@@ -231,3 +232,35 @@ def test_build_and_commit_exclude_untracked_and_gitignored_server_files(tmp_path
     assert "server/untracked_scratch.py" not in listed
     assert "server/ignored_local.py" not in listed
 
+
+
+def test_payload_readme_links_to_missing_files_become_absolute(tmp_path):
+    source = _copy_source(tmp_path / "src")
+    (source / "README.md").write_text(
+        '<img src="assets/mark.png" width="9">\n'
+        '<a href="promo.mp4">demo</a>\n'
+        "![shot](./assets/shot.gif)\n"
+        "[docs](docs/compatibility.md#matrix) [lic](LICENSE) [web](https://example.com/x)"
+        " [anchor](#top) [abs](/root.md)\n"
+    )
+    out = tmp_path / "out"
+    payload.build_payload(source, out)
+    version = json.loads((out / "package.json").read_text())["version"]
+    raw = f"https://raw.githubusercontent.com/yuzushi-dev/session-handoff/v{version}/"
+    blob = f"https://github.com/yuzushi-dev/session-handoff/blob/v{version}/"
+    text = (out / "README.md").read_text()
+    assert f'src="{raw}assets/mark.png"' in text
+    assert f'href="{blob}promo.mp4"' in text
+    assert f"]({raw}assets/shot.gif)" in text
+    assert f"]({blob}docs/compatibility.md#matrix)" in text
+    for untouched in ("[lic](LICENSE)", "(https://example.com/x)", "(#top)", "(/root.md)"):
+        assert untouched in text
+
+
+def test_real_readme_has_no_relative_links_left_in_the_payload(tmp_path):
+    out = tmp_path / "out"
+    payload.build_payload(ROOT, out)
+    text = (out / "README.md").read_text()
+    leftovers = re.findall(r'(?:\]\(|(?:src|href)=")(?![A-Za-z][A-Za-z0-9+.-]*:|#|/)([^)"\s]+)', text)
+    shipped = {p.relative_to(out).as_posix() for p in out.rglob("*") if p.is_file()}
+    assert [name for name in leftovers if name.partition("#")[0] not in shipped] == []

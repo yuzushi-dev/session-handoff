@@ -26,6 +26,10 @@ README result is context, not fresh certification.
 | Codex 0.159.2 with the candidate Sando plugin | Linux | `not-run` | Composition requires its own exact-build live case |
 | The same combinations | macOS | `not-run` | A Linux simulation cannot certify macOS |
 
+A live probe on 2026-12-08 ran Codex 0.173.0 on Linux and exercised the plugin hooks and the MCP
+server; both passed. The model behind it was a Sonnet shim, not a GPT model. It is recorded here
+as context only: it has no receipt bound to this package's content, so no row above changes.
+
 Offline fixture results prove the report and adapter contracts only. They do
 not change a row in this table to `passed`. A failed native case remains failed
 in its receipt; a later omitted probe cannot overwrite it with `not-run`.

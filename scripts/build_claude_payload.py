@@ -307,6 +307,48 @@ def check_references(root: Path, files: list[str], target: Target) -> list[str]:
     return problems
 
 
+REPO_SLUG = "yuzushi-dev/session-handoff"
+_REL_LINK_RE = re.compile(
+    r'(?P<md_img>!\[[^\]]*\]\()(?P<md_img_url>[^)\s]+)'
+    r'|(?P<md>\]\()(?P<md_url>[^)\s]+)'
+    r'|(?P<attr>\b(?P<attr_name>src|href)=")(?P<attr_url>[^"]+)'
+)
+
+
+def absolutize_readme_links(text: str, payload_files: set[str], version: str) -> str:
+    """Point relative README links/images at the tagged GitHub tree.
+
+    The payload ships only the README, not the docs, assets or demo media it
+    links to.  Links to files that are not in the payload become absolute URLs
+    (``blob`` for links, ``raw.githubusercontent.com`` for images) pinned to the
+    ``v<version>`` tag; links to payload files and anchors/URLs are left alone.
+    """
+
+    def rewrite(url: str, image: bool) -> str:
+        if re.match(r"[A-Za-z][A-Za-z0-9+.-]*:", url) or url.startswith(("#", "/")):
+            return url
+        path, sep, fragment = url.partition("#")
+        path = path[2:] if path.startswith("./") else path
+        if not path or path in payload_files:
+            return url
+        base = (
+            f"https://raw.githubusercontent.com/{REPO_SLUG}/v{version}/"
+            if image
+            else f"https://github.com/{REPO_SLUG}/blob/v{version}/"
+        )
+        return base + path + sep + fragment
+
+    def sub(match: re.Match[str]) -> str:
+        if match.group("md_img"):
+            return match.group("md_img") + rewrite(match.group("md_img_url"), True)
+        if match.group("md"):
+            return match.group("md") + rewrite(match.group("md_url"), False)
+        image = match.group("attr_name") == "src"
+        return match.group("attr") + rewrite(match.group("attr_url"), image)
+
+    return _REL_LINK_RE.sub(sub, text)
+
+
 def build_payload(root: Path, out: Path, target: Target = CLAUDE) -> list[str]:
     """Copy the allowlisted tree into ``out`` (must be absent or empty).
 
@@ -346,12 +388,17 @@ def build_payload(root: Path, out: Path, target: Target = CLAUDE) -> list[str]:
                 raise PayloadError(f"output directory must be empty: {out}")
         out.mkdir(parents=True, exist_ok=True)
         for name in files:
-            target = out / name
-            target.parent.mkdir(parents=True, exist_ok=True)
+            destination = out / name
+            destination.parent.mkdir(parents=True, exist_ok=True)
             if name == "package.json":
-                target.write_text(json.dumps(reduced, indent=2) + "\n", encoding="utf-8")
+                destination.write_text(json.dumps(reduced, indent=2) + "\n", encoding="utf-8")
+            elif name == "README.md":
+                text = (source_tree / name).read_text(encoding="utf-8")
+                destination.write_text(
+                    absolutize_readme_links(text, set(files), reduced["version"]), encoding="utf-8"
+                )
             else:
-                shutil.copy2(source_tree / name, target)
+                shutil.copy2(source_tree / name, destination)
         return files
     finally:
         if scratch is not None:
