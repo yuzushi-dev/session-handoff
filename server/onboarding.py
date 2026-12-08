@@ -35,21 +35,33 @@ def _passwd_home() -> Path | None:
         return None
 
 
-def _unattended_setup_allowed(home: Path, client: str) -> bool:
-    """Whether the first session may run ``setup --yes`` for ``client`` on its own.
+def is_account_home(home: Path) -> bool:
+    """Whether ``home`` (the effective home) and ``$HOME`` both equal the passwd home.
 
-    Only for the account's own home (``$HOME`` and the effective home both equal the
-    passwd home) and a launcher that resolves inside it: a session started with a
-    temporary HOME but the real PATH must never rewrite a launcher it does not own.
+    False when the passwd entry is missing: a temporary HOME, a SESSION_HANDOFF_HOME
+    other than ``$HOME`` or an unknown account all count as foreign.
     """
     passwd_home = _passwd_home()
-    if passwd_home is None or home != passwd_home:
+    if passwd_home is None or home.resolve() != passwd_home:
         return False
     env_home = os.environ.get("HOME")
     if env_home is not None and Path(env_home).expanduser().resolve() != passwd_home:
         return False
+    return True
+
+
+def _unattended_setup_allowed(home: Path, client: str) -> bool:
+    """Whether the first session may run ``setup --yes`` for ``client`` on its own.
+
+    Only for the account's own home and a launcher whose replaced file lies inside it
+    (a symlink there may point anywhere: setup moves it aside, never follows it). A
+    session started with a temporary HOME but the real PATH must never rewrite a
+    launcher it does not own; one outside the home is left to a manual setup.
+    """
+    if not is_account_home(home):
+        return False
     executable = shutil.which(client)
-    return executable is not None and setup.launcher_within_home(home, Path(executable))
+    return executable is not None and setup.launcher_outside_home(home, Path(executable), check_target=False) is None
 
 
 def _setup_state(home: Path) -> tuple[set[str], set[str]]:

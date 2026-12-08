@@ -109,6 +109,9 @@ npx session-handoff@latest setup
 
 Add `--client claude` or `--client codex` to select one client, and `--yes` for non-interactive
 setup (it still does not grant telemetry consent). Restart your terminal and client afterward.
+`--client NAME --launcher PATH` wraps that executable instead of the one found on PATH. When
+`HOME` or `SESSION_HANDOFF_HOME` is not your account's home directory, `--yes` refuses a launcher
+found outside that home: pass it with `--launcher`, or run setup without `--yes`.
 
 ## What you get
 

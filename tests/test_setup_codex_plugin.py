@@ -812,6 +812,9 @@ def test_launcher_notice_from_slim_payload_without_active_plugin_falls_back_to_m
 ):
     home, _codex = _codex_home(tmp_path)
     monkeypatch.setenv("SESSION_HANDOFF_HOME", str(home))
+    # the account's own home: only the slim payload's limits can decline the install here
+    monkeypatch.setattr(onboarding, "_passwd_home", lambda: home.resolve())
+    monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("PATH", str(home / ".local/bin"))
     monkeypatch.delenv("SESSION_HANDOFF_CONTROL", raising=False)
     monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
@@ -947,23 +950,23 @@ def test_onboarding_with_home_other_than_the_passwd_home_shows_the_manual_notice
     _assert_manual_notice_and_untouched(result, root, home, launcher, before)
 
 
-def test_onboarding_from_the_slim_codex_plugin_cache_installs_launcher_only(tmp_path, reduced_codex):
+def test_onboarding_from_the_slim_codex_plugin_cache_installs_launcher_only(tmp_path, reduced_codex, account_home_env):
     home = tmp_path / "home"
     root = _payload_in_codex_cache(home, reduced_codex)
     bindir, log = home / "bin", tmp_path / "codex-calls.log"
     bindir.mkdir(parents=True)
     (bindir / "python3").symlink_to(sys.executable)
-    real = _stub(home / "real/codex")  # automatic setup only wraps a launcher that resolves inside HOME
+    real = _stub(tmp_path / "real/codex")  # a symlink in HOME may point outside it: moved aside, not followed
     (bindir / "codex").symlink_to(real)
     # a stand-in for the Codex CLI that records every `mcp ...` call it receives
     real.write_text(f"#!/bin/sh\necho \"$@\" >> {shlex.quote(str(log))}\necho 'codex-cli 0.173.0'\n")
-    env = {
-        "HOME": str(home), "SESSION_HANDOFF_HOME": str(home), "PATH": str(bindir),
-        "PYTHONDONTWRITEBYTECODE": "1",
+    # the account's own home, also for the detached `setup --yes` the notice spawns
+    env = account_home_env({
+        "PATH": str(bindir), "PYTHONDONTWRITEBYTECODE": "1",
         # Codex hooks do not export CODEX_THREAD_ID, and a Codex started from a Claude
         # Code shell inherits this one: the payload, not the environment, names the host.
         "CLAUDE_CODE_SESSION_ID": "inherited-from-a-claude-shell",
-    }
+    }, home)
     result = _notice_from_payload(root, env, passwd_home=home)
 
     assert "Installing it for codex in the background" in result.stdout
@@ -976,6 +979,7 @@ def test_onboarding_from_the_slim_codex_plugin_cache_installs_launcher_only(tmp_
     assert not log.exists() or "mcp" not in log.read_text()
     assert (bindir.resolve() / "codex").is_symlink() is False
     assert (bindir / "codex").read_text().startswith("#!/bin/sh\nexec python3")
+    assert not list(real.parent.glob("codex.session-handoff-*"))
 
 
 # ------------------------------------------------------------------------------- doctor

@@ -269,22 +269,17 @@ def test_entrypoint_resolves_package_root_when_called_through_npm_bin(tmp_path):
     assert "Install the user-scoped" in result.stdout
 
 
-def test_npx_setup_uses_the_resolved_package_root(tmp_path):
+def test_npx_setup_uses_the_resolved_package_root(tmp_path, account_home_env):
     npm_bin = tmp_path / "node_modules/.bin"
     npm_bin.mkdir(parents=True)
     entrypoint = npm_bin / "session-handoff"
     entrypoint.symlink_to(ROOT / "bin/session-handoff")
-    # unattended setup only wraps a launcher inside the home it configures
-    fake_client = tmp_path / "home/bin/codex"
-    fake_client.parent.mkdir(parents=True)
+    fake_client = tmp_path / "bin/codex"  # outside the home: fine for the account's own home
+    fake_client.parent.mkdir()
     fake_client.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     fake_client.chmod(0o755)
 
-    env = {
-        **os.environ,
-        "PATH": str(fake_client.parent),
-        "SESSION_HANDOFF_HOME": str(tmp_path / "home"),
-    }
+    env = account_home_env({**os.environ, "PATH": str(fake_client.parent)}, tmp_path / "home")
     result = subprocess.run(
         [sys.executable, str(entrypoint), "setup", "--client", "codex", "--yes"],
         text=True,
@@ -331,17 +326,108 @@ def test_unattended_setup_refuses_a_launcher_outside_home_unless_given_explicitl
     assert json.loads((home / ".config/session-handoff/state.json").read_text())["clients"] == ["codex"]
 
 
-def test_setup_reinstall_reports_reconciliation_instead_of_no_change(tmp_path):
-    # unattended setup only wraps a launcher inside the home it configures
-    fake_client = tmp_path / "home/bin/codex"
-    fake_client.parent.mkdir(parents=True)
+def _client_stub(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+_SETUP_YES = [sys.executable, str(ROOT / "bin/session-handoff"), "setup", "--client", "codex", "--yes"]
+
+
+def test_unattended_setup_with_the_account_home_wraps_a_symlink_to_a_target_outside_it(tmp_path, account_home_env):
+    # e.g. ~/.local/bin/codex -> /usr/local/lib/node_modules/...: as before the guard, the
+    # symlink in HOME is moved aside and wrapped, its target outside HOME is left alone
+    home = tmp_path / "home"
+    target = _client_stub(tmp_path / "usr-local/lib/codex")
+    before = target.read_bytes()
+    link = home / ".local/bin/codex"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(target)
+    env = account_home_env({**os.environ, "PATH": str(link.parent)}, home)
+
+    result = subprocess.run(_SETUP_YES, text=True, capture_output=True, check=False, env=env)
+
+    assert result.returncode == 0, result.stderr
+    assert target.read_bytes() == before
+    assert not list(target.parent.glob("codex.session-handoff-*"))
+    assert (link.parent / "codex.session-handoff-original").resolve() == target
+
+
+@pytest.mark.parametrize("layout", ["link-in-home-to-target-outside", "link-outside-home-to-target-inside"])
+def test_unattended_setup_with_a_foreign_home_names_the_path_outside_it(tmp_path, layout):
+    home = tmp_path / "home"  # HOME of this run; the passwd home is the real one
+    if layout == "link-in-home-to-target-outside":
+        offending = _client_stub(tmp_path / "usr-local/lib/codex")
+        link = home / ".local/bin/codex"
+        link.parent.mkdir(parents=True)
+        link.symlink_to(offending)
+    else:
+        target = _client_stub(home / ".local/share/codex/codex")
+        link = tmp_path / "outside/bin/codex"
+        link.parent.mkdir(parents=True)
+        link.symlink_to(target)
+        offending = None  # the launcher itself: the message says "it"
+    env = {**os.environ, "PATH": str(link.parent), "HOME": str(home), "SESSION_HANDOFF_HOME": str(home)}
+
+    result = subprocess.run(_SETUP_YES, text=True, capture_output=True, check=False, env=env)
+
+    assert result.returncode == 2
+    where = offending if offending is not None else "it"
+    assert f"Refusing to wrap {link} without confirmation: {where} is outside {home}, and this run" in result.stderr
+    assert link.is_symlink() and not (home / ".config/session-handoff/state.json").exists()
+
+
+def test_unattended_setup_refuses_when_session_handoff_home_is_not_home(tmp_path, account_home_env):
+    # $HOME is the account home, but setup would configure another home: a launcher
+    # outside that one (here, inside the account home) is not wrapped unattended
+    account = tmp_path / "account"
+    fake_client = _client_stub(account / ".local/bin/codex")
+    env = {**account_home_env({**os.environ, "PATH": str(fake_client.parent)}, account),
+           "SESSION_HANDOFF_HOME": str(tmp_path / "other")}
+
+    result = subprocess.run(_SETUP_YES, text=True, capture_output=True, check=False, env=env)
+
+    assert result.returncode == 2 and "--launcher" in result.stderr
+    assert not list(fake_client.parent.glob("codex.session-handoff-*"))
+
+
+@pytest.mark.parametrize("clients", [[], ["--client", "codex", "--client", "claude"]])
+def test_launcher_needs_exactly_one_client(tmp_path, clients):
+    fake_client = _client_stub(tmp_path / "bin/codex")
+    env = {**os.environ, "PATH": str(fake_client.parent), "SESSION_HANDOFF_HOME": str(tmp_path / "home")}
+    command = [sys.executable, str(ROOT / "bin/session-handoff"), "setup", *clients, "--yes",
+               "--launcher", str(fake_client)]
+
+    result = subprocess.run(command, text=True, capture_output=True, check=False, env=env)
+
+    assert result.returncode == 2
+    assert "--launcher needs exactly one --client" in result.stderr
+    assert not list(fake_client.parent.glob("codex.session-handoff-*"))
+
+
+@pytest.mark.parametrize("kind", ["relative", "directory", "missing"])
+def test_launcher_must_be_the_absolute_path_of_an_existing_file(tmp_path, kind):
+    fake_client = _client_stub(tmp_path / "bin/codex")
+    value = {"relative": "bin/codex", "directory": str(fake_client.parent),
+             "missing": str(tmp_path / "bin/nope")}[kind]
+    env = {**os.environ, "PATH": str(fake_client.parent), "SESSION_HANDOFF_HOME": str(tmp_path / "home")}
+
+    result = subprocess.run([*_SETUP_YES, "--launcher", value], text=True, capture_output=True,
+                            check=False, env=env, cwd=tmp_path)
+
+    assert result.returncode == 2
+    assert f"--launcher must be the absolute path of an existing file: {value}" in result.stderr
+    assert not (tmp_path / "home/.config/session-handoff/state.json").exists()
+
+
+def test_setup_reinstall_reports_reconciliation_instead_of_no_change(tmp_path, account_home_env):
+    fake_client = tmp_path / "bin/codex"
+    fake_client.parent.mkdir()
     fake_client.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     fake_client.chmod(0o755)
-    env = {
-        **os.environ,
-        "PATH": str(fake_client.parent),
-        "SESSION_HANDOFF_HOME": str(tmp_path / "home"),
-    }
+    env = account_home_env({**os.environ, "PATH": str(fake_client.parent)}, tmp_path / "home")
     command = [sys.executable, str(ROOT / "bin/session-handoff"), "setup", "--client", "codex", "--yes"]
 
     first = subprocess.run(command, text=True, capture_output=True, check=False, env=env)
@@ -352,7 +438,7 @@ def test_setup_reinstall_reports_reconciliation_instead_of_no_change(tmp_path):
     assert "nothing changed" not in second.stdout
 
 
-def test_packed_tarball_runs_through_npx_setup(tmp_path):
+def test_packed_tarball_runs_through_npx_setup(tmp_path, account_home_env):
     destination = tmp_path / "dist"
     destination.mkdir()
     packed = subprocess.run(
@@ -378,16 +464,15 @@ def test_packed_tarball_runs_through_npx_setup(tmp_path):
     assert "package/docs/CHANGELOG-0.7.8.md" in contents
     assert "package/server/migration_engine.py" in contents
 
-    client_dir = tmp_path / "home/bin"  # unattended setup wraps only launchers inside the home
-    client_dir.mkdir(parents=True)
+    client_dir = tmp_path / "bin"
+    client_dir.mkdir()
     client = client_dir / "codex"
     client.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     client.chmod(0o755)
-    env = {
-        **os.environ,
-        "PATH": str(client_dir) + os.pathsep + os.environ.get("PATH", os.defpath),
-        "SESSION_HANDOFF_HOME": str(tmp_path / "home"),
-    }
+    env = account_home_env(
+        {**os.environ, "PATH": str(client_dir) + os.pathsep + os.environ.get("PATH", os.defpath)},
+        tmp_path / "home",
+    )
     result = subprocess.run(
         [
             "npm",

@@ -10,6 +10,7 @@ import time
 import pytest
 
 from server import telemetry
+from server import onboarding
 from server import setup as onboarding_setup
 
 
@@ -207,6 +208,9 @@ def test_auto_install_falls_back_to_manual_notice_when_client_is_not_on_path(tmp
     from server.onboarding import launcher_notice
 
     monkeypatch.setenv("SESSION_HANDOFF_HOME", str(tmp_path))
+    # the account's own home: only the missing client can decline the install here
+    monkeypatch.setattr(onboarding, "_passwd_home", lambda: tmp_path.resolve())
+    monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("PATH", str(tmp_path / "empty-bin"))  # deliberately has no "claude"
     (tmp_path / "empty-bin").mkdir()
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "sess-1")
@@ -346,3 +350,38 @@ def test_displayed_setup_commands_work_without_node(tmp_path):
     assert telemetry.load_config(home)["enabled"] is True
     assert "Telemetry disabled" in run([*cli, "no"])
     assert telemetry.load_config(home)["enabled"] is False
+
+
+@pytest.mark.parametrize("foreign", ["effective-home", "env-home"])
+def test_unattended_setup_needs_both_homes_to_be_the_passwd_home(tmp_path, monkeypatch, foreign):
+    # The launcher lies inside the effective home, so only the home checks can decline.
+    account, other = tmp_path / "account", tmp_path / "other"
+    effective = other if foreign == "effective-home" else account
+    launcher = effective / ".local/bin/claude"
+    monkeypatch.setattr(onboarding.shutil, "which", lambda client: str(launcher))
+    monkeypatch.setattr(onboarding, "_passwd_home", lambda: account.resolve())
+    monkeypatch.setenv("HOME", str(other if foreign == "env-home" else account))
+
+    assert onboarding._unattended_setup_allowed(effective.resolve(), "claude") is False
+    # control: the same layout with both homes at the passwd home is allowed
+    monkeypatch.setattr(onboarding, "_passwd_home", lambda: effective.resolve())
+    monkeypatch.setenv("HOME", str(effective))
+    assert onboarding._unattended_setup_allowed(effective.resolve(), "claude") is True
+
+
+def test_launcher_outside_home_names_the_written_file_then_the_target(tmp_path):
+    from server.setup import launcher_outside_home
+
+    home, outside = tmp_path / "home", tmp_path / "outside"
+    (home / "bin").mkdir(parents=True)
+    outside.mkdir()
+    (outside / "codex-real").write_text("x")
+    (home / "codex-real").write_text("x")
+    (home / "bin/codex").symlink_to(outside / "codex-real")  # in HOME -> target outside
+    (outside / "codex").symlink_to(home / "codex-real")  # outside HOME -> target inside
+
+    assert launcher_outside_home(home, home / "bin/codex") == (outside / "codex-real").resolve()
+    assert launcher_outside_home(home, home / "bin/codex", check_target=False) is None
+    assert launcher_outside_home(home, outside / "codex") == outside.resolve() / "codex"
+    assert launcher_outside_home(home, outside / "codex", check_target=False) == outside.resolve() / "codex"
+    assert launcher_outside_home(home, home / "codex-real") is None
