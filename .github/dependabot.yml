@@ -4,7 +4,17 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      # 7.1.0 broke CI (PR #14); retry by removing this entry.
+      - dependency-name: actions/setup-node
+        versions: ["7.1.x"]
   - package-ecosystem: npm
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      # These bumps broke CI (PRs #13, #19); retry by removing these entries.
+      - dependency-name: esbuild
+        versions: ["0.28.x"]
+      - dependency-name: "@modelcontextprotocol/client"
+        versions: ["2.4.x"]
