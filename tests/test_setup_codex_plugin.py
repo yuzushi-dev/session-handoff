@@ -8,7 +8,10 @@ import shutil
 import subprocess
 import sys
 import time
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    tomllib = None
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1317,6 +1320,7 @@ def test_codex_unreadable_toml_1_1_with_plugin_table_warns_switching_is_off(tmp_
     assert "supervised session switching is off" not in capsys.readouterr().err
 
 
+@pytest.mark.skipif(tomllib is None, reason="tomllib needs Python 3.11+")
 def test_codex_transport_args_use_utf8_not_surrogate_pairs_for_non_bmp_paths(tmp_path, monkeypatch):
     home = tmp_path / "home-\U0001f680"
     cached = enable_plugin(home)

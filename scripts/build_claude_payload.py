@@ -195,7 +195,9 @@ def reduced_package_json(source: dict, files: list[str], target: Target = CLAUDE
 
 
 def _stdlib() -> frozenset[str]:
-    return frozenset(sys.stdlib_module_names) | {"__future__"}
+    # tomllib joined the standard library in 3.11; the code that imports it keeps a
+    # 3.10 fallback, so the payload check must accept it when it runs on 3.10 too.
+    return frozenset(sys.stdlib_module_names) | {"__future__", "tomllib"}
 
 
 def check_imports(root: Path, files: list[str]) -> list[str]:

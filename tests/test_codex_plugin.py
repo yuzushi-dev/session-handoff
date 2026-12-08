@@ -1,7 +1,10 @@
 """Codex plugin detection: config.toml parsing, plugin cache, MCP entry ownership."""
 
 import json
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    tomllib = None
 from pathlib import Path
 
 import pytest
@@ -46,8 +49,13 @@ source = "https://github.com/yuzushi-dev/yuzushi-plugins.git"
 """
 
 
+requires_tomllib = pytest.mark.skipif(tomllib is None, reason="tomllib needs Python 3.11+")
+
+
 @pytest.fixture(params=["tomllib", "fallback"])
 def toml_backend(request, monkeypatch):
+    if request.param == "tomllib" and tomllib is None:
+        pytest.skip("tomllib needs Python 3.11+")
     if request.param == "fallback":
         monkeypatch.setattr(codex_plugin, "tomllib", None)
     return request.param
@@ -80,6 +88,7 @@ def test_codex_home_honors_codex_home_and_defaults_to_dot_codex(tmp_path, monkey
     assert codex_home(tmp_path) == tmp_path / "elsewhere"
 
 
+@requires_tomllib
 def test_fallback_parser_agrees_with_tomllib():
     text = USER_CHECKOUT_CONFIG + (
         '[a."b.c"]\nlist = [1,\n  2, # comment\n]\ninline = {x = 1, y = "z"}\n'
@@ -126,6 +135,7 @@ def test_fallback_parser_handles_space_datetimes_and_read_config_guards_all_erro
     assert "inactive" in capsys.readouterr().err
 
 
+@requires_tomllib
 @pytest.mark.parametrize(
     "text",
     ['a = ', 'a = "open\n', "[unterminated\n", "a = 1\na = 2\n", "a = [1, 2\n", "a = { b = 1, b.c = 2 }\n", 'a = """x""""""\n'],
