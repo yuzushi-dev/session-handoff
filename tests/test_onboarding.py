@@ -19,7 +19,17 @@ ROOT = Path(__file__).resolve().parents[1]
 _CLIENT_SESSION_VARS = {"CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"}
 
 
-def run_start(home, *, extra_env=None):
+# Runs the SessionStart hook as if ``home`` were the account's passwd home: automatic
+# setup only runs there, and a test cannot change the real passwd entry.
+_HOOK_AS_PASSWD_HOME = (
+    "import os, runpy, sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]);"
+    "from server import onboarding;"
+    "onboarding._passwd_home = lambda: Path(os.environ['HOME']).resolve();"
+    "sys.argv = [sys.argv[2]]; runpy.run_path(sys.argv[0], run_name='__main__')"
+)
+
+
+def run_start(home, *, extra_env=None, as_passwd_home=False):
     # Also strip the client-session vars: this test may itself be running
     # inside a Claude Code or Codex session, and the hook must not mistake
     # that ambient state for the session under test detecting a client.
@@ -27,8 +37,11 @@ def run_start(home, *, extra_env=None):
            if key not in {"SESSION_HANDOFF_CONTROL", "DO_NOT_TRACK", *_CLIENT_SESSION_VARS}}
     env.update(HOME=str(home), SESSION_HANDOFF_HOME=str(home),
                **(extra_env or {}))
+    hook = str(ROOT / "hooks/session-start.py")
+    command = ([sys.executable, "-c", _HOOK_AS_PASSWD_HOME, str(ROOT), hook]
+               if as_passwd_home else [sys.executable, hook])
     result = subprocess.run(
-        [sys.executable, str(ROOT / "hooks/session-start.py")],
+        command,
         input='{"hook_event_name":"SessionStart","source":"startup"}',
         text=True, capture_output=True, env=env, timeout=10, check=True,
     )
@@ -64,7 +77,8 @@ def _stub_client_bin(tmp_path):
 
 def test_first_start_auto_installs_the_detected_client(tmp_path):
     bindir = _stub_client_bin(tmp_path)
-    result = run_start(tmp_path, extra_env={"PATH": str(bindir), "CLAUDE_CODE_SESSION_ID": "sess-1"})
+    result = run_start(tmp_path, extra_env={"PATH": str(bindir), "CLAUDE_CODE_SESSION_ID": "sess-1"},
+                       as_passwd_home=True)
     message = result["systemMessage"]
     assert "Installing it for claude in the background" in message
     assert shlex.join(["python3", str(ROOT / "bin/session-handoff"),
@@ -88,7 +102,10 @@ def test_spawn_failure_releases_notice_for_retry(tmp_path, monkeypatch):
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "sess-1")
     monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
     monkeypatch.delenv("SESSION_HANDOFF_CONTROL", raising=False)
-    monkeypatch.setattr(onboarding.shutil, "which", lambda client: "/tmp/fake-client")
+    launcher = tmp_path / ".local/bin/claude"
+    monkeypatch.setattr(onboarding.shutil, "which", lambda client: str(launcher))
+    monkeypatch.setattr(onboarding, "_passwd_home", lambda: tmp_path.resolve())
+    monkeypatch.setenv("HOME", str(tmp_path))
     calls = []
 
     def fail_once(*args):

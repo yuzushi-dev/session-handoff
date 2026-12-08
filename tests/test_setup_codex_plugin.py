@@ -883,13 +883,77 @@ def _wait_for(path: Path, seconds: float = 30.0) -> bool:
     return False
 
 
+def _notice_from_payload(root: Path, env: dict, *, passwd_home: Path) -> subprocess.CompletedProcess:
+    """Run ``launcher_notice`` from an installed payload, as if ``passwd_home`` were the passwd home."""
+    code = (
+        "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]);"
+        "from server import onboarding; onboarding._passwd_home = lambda: Path(sys.argv[2]).resolve();"
+        "print(onboarding.launcher_notice(Path(sys.argv[1])))"
+    )
+    return subprocess.run(
+        [sys.executable, "-I", "-c", code, str(root), str(passwd_home)],
+        env=env, capture_output=True, text=True, check=True,
+    )
+
+
+def _assert_manual_notice_and_untouched(result, root: Path, home: Path, launcher: Path, before: bytes) -> None:
+    assert "Automatic session switching (optional)" in result.stdout
+    assert "Installing it for" not in result.stdout
+    # the local command, not the npx fallback: the payload could install, the guard declined
+    local = shlex.join(["python3", str(root / "bin/session-handoff"), "setup", "--client", "codex"])
+    assert local in result.stdout
+    time.sleep(1.0)  # a (wrongly) spawned detached setup would have acted by now
+    assert launcher.read_bytes() == before and not launcher.is_symlink()
+    assert not list(launcher.parent.glob("codex.session-handoff-*"))
+    assert not (home / STATE_PATH).exists()
+    assert (home / ".config/session-handoff/launcher-notice-v1").read_text() == "manual\n"
+
+
+def test_onboarding_from_the_slim_codex_cache_never_wraps_a_launcher_outside_home(tmp_path, reduced_codex):
+    # Live probe: a session with a temporary HOME but the real PATH replaced the user's
+    # real ~/.local/bin/codex (outside that HOME) with a launcher into a temporary bundle.
+    home = tmp_path / "home"
+    root = _payload_in_codex_cache(home, reduced_codex)
+    outside = tmp_path / "real-user/.local/bin"
+    launcher = _stub(outside / "codex", "codex-cli 0.173.0")
+    (outside / "python3").symlink_to(sys.executable)
+    before = launcher.read_bytes()
+    env = {
+        "HOME": str(home), "SESSION_HANDOFF_HOME": str(home), "PATH": str(outside),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+
+    # passwd home == HOME, so only the launcher-outside-HOME guard can decline here
+    result = _notice_from_payload(root, env, passwd_home=home)
+
+    _assert_manual_notice_and_untouched(result, root, home, launcher, before)
+
+
+def test_onboarding_with_home_other_than_the_passwd_home_shows_the_manual_notice(tmp_path, reduced_codex):
+    home = tmp_path / "home"
+    root = _payload_in_codex_cache(home, reduced_codex)
+    bindir = home / ".local/bin"
+    launcher = _stub(bindir / "codex", "codex-cli 0.173.0")
+    (bindir / "python3").symlink_to(sys.executable)
+    before = launcher.read_bytes()
+    env = {
+        "HOME": str(home), "SESSION_HANDOFF_HOME": str(home), "PATH": str(bindir),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+
+    # the launcher is inside HOME, but HOME is not the account's passwd home
+    result = _notice_from_payload(root, env, passwd_home=tmp_path / "account-home")
+
+    _assert_manual_notice_and_untouched(result, root, home, launcher, before)
+
+
 def test_onboarding_from_the_slim_codex_plugin_cache_installs_launcher_only(tmp_path, reduced_codex):
     home = tmp_path / "home"
     root = _payload_in_codex_cache(home, reduced_codex)
     bindir, log = home / "bin", tmp_path / "codex-calls.log"
     bindir.mkdir(parents=True)
     (bindir / "python3").symlink_to(sys.executable)
-    real = _stub(tmp_path / "real/codex")
+    real = _stub(home / "real/codex")  # automatic setup only wraps a launcher that resolves inside HOME
     (bindir / "codex").symlink_to(real)
     # a stand-in for the Codex CLI that records every `mcp ...` call it receives
     real.write_text(f"#!/bin/sh\necho \"$@\" >> {shlex.quote(str(log))}\necho 'codex-cli 0.173.0'\n")
@@ -900,11 +964,7 @@ def test_onboarding_from_the_slim_codex_plugin_cache_installs_launcher_only(tmp_
         # Code shell inherits this one: the payload, not the environment, names the host.
         "CLAUDE_CODE_SESSION_ID": "inherited-from-a-claude-shell",
     }
-    code = (
-        "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]);"
-        "from server.onboarding import launcher_notice; print(launcher_notice(Path(sys.argv[1])))"
-    )
-    result = subprocess.run([sys.executable, "-I", "-c", code, str(root)], env=env, capture_output=True, text=True, check=True)
+    result = _notice_from_payload(root, env, passwd_home=home)
 
     assert "Installing it for codex in the background" in result.stdout
     assert "setup --client codex" not in result.stdout  # nothing to suggest for the running client

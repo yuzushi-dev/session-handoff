@@ -167,6 +167,22 @@ def setup_plan(
     }
 
 
+def launcher_within_home(home: Path, launcher: Path) -> bool:
+    """Whether wrapping ``launcher`` stays inside ``home``, checked with resolve().
+
+    Both the file setup replaces (the launcher name in its resolved directory: a
+    symlinked launcher is moved aside, never followed) and the launcher's fully
+    resolved target must lie under the resolved home. Unattended setup refuses
+    anything else, so a temporary HOME can never rewrite a launcher it does not own.
+    """
+    try:
+        root = home.resolve()
+        written = launcher.parent.resolve() / launcher.name
+        return written.is_relative_to(root) and launcher.resolve().is_relative_to(root)
+    except (OSError, RuntimeError):
+        return False
+
+
 def _plugin_clients(home: Path, clients: list[str]) -> list[str]:
     """Clients whose MCP server and skill are already supplied by an enabled plugin.
 

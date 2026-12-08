@@ -30,7 +30,7 @@ def _central_list_limit(value: str) -> int:
     return limit
 
 from server.session_switch import SessionSupervisor, _python_cli_command, _telemetry_notice
-from server.setup import SetupError, clear_installation_id, ensure_installation_id, install_setup, lifecycle_registered, mark_lifecycle_registered, render_plan, restore_setup, setup_plan
+from server.setup import SetupError, clear_installation_id, ensure_installation_id, install_setup, launcher_within_home, lifecycle_registered, mark_lifecycle_registered, render_plan, restore_setup, setup_plan
 from server.command_matrix import main as doctor_main
 from server import checkpoint, handoff_store
 import server.telemetry as telemetry
@@ -222,13 +222,21 @@ def _setup(argv: list[str]) -> int:
         help="Only configure one client; repeat to configure both.",
     )
     parser.add_argument("-y", "--yes", action="store_true", help="Skip the confirmation prompt.")
+    parser.add_argument(
+        "--launcher",
+        metavar="PATH",
+        help="Wrap this client executable instead of the one found on PATH (needs one --client).",
+    )
     args = parser.parse_args(argv)
 
     requested = args.client or ["codex", "claude"]
+    if args.launcher is not None and len(set(requested)) != 1:
+        print("--launcher needs exactly one --client", file=sys.stderr)
+        return 2
     executable_paths: dict[str, Path] = {}
     missing: list[str] = []
     for client in dict.fromkeys(requested):
-        executable = shutil.which(client)
+        executable = args.launcher if args.launcher is not None else shutil.which(client)
         if executable:
             executable_paths[client] = Path(executable)
         else:
@@ -246,6 +254,18 @@ def _setup(argv: list[str]) -> int:
     except telemetry.TelemetryConfigError as exc:
         print(f"Setup failed: {exc}", file=sys.stderr)
         return 1
+    if args.yes and args.launcher is None:
+        # Unattended setup (also the first-session auto-install) only wraps launchers it
+        # found inside this home; anything else needs confirmation or an explicit path.
+        outside = [client for client, path in executable_paths.items() if not launcher_within_home(home, path)]
+        if outside:
+            for client in outside:
+                print(
+                    f"Refusing to wrap {executable_paths[client]} without confirmation: it is outside {home}. "
+                    f"Run setup without --yes, or pass --client {client} --launcher PATH.",
+                    file=sys.stderr,
+                )
+            return 2
     package_root = PACKAGE_ROOT
     plan = setup_plan(package_root, home, list(executable_paths), executable_paths=executable_paths)
     print(render_plan(plan))

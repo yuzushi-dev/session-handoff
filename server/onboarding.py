@@ -2,6 +2,7 @@
 
 import json
 import os
+import pwd
 import shlex
 import shutil
 import stat
@@ -25,6 +26,30 @@ _IN_PROGRESS_TTL_SECONDS = 60.0
 def _home() -> Path:
     selected = os.environ.get("SESSION_HANDOFF_HOME")
     return (Path(selected).expanduser() if selected is not None else Path.home()).resolve()
+
+
+def _passwd_home() -> Path | None:
+    try:
+        return Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+    except (KeyError, OSError, RuntimeError):
+        return None
+
+
+def _unattended_setup_allowed(home: Path, client: str) -> bool:
+    """Whether the first session may run ``setup --yes`` for ``client`` on its own.
+
+    Only for the account's own home (``$HOME`` and the effective home both equal the
+    passwd home) and a launcher that resolves inside it: a session started with a
+    temporary HOME but the real PATH must never rewrite a launcher it does not own.
+    """
+    passwd_home = _passwd_home()
+    if passwd_home is None or home != passwd_home:
+        return False
+    env_home = os.environ.get("HOME")
+    if env_home is not None and Path(env_home).expanduser().resolve() != passwd_home:
+        return False
+    executable = shutil.which(client)
+    return executable is not None and setup.launcher_within_home(home, Path(executable))
 
 
 def _setup_state(home: Path) -> tuple[set[str], set[str]]:
@@ -236,6 +261,8 @@ def launcher_notice(plugin_root: Path) -> str | None:
             client = None  # detected via env, but not runnable here: don't spawn a doomed install
         if client is not None and not _can_install_locally(plugin_root, home, client):
             client = None  # reduced payload cannot install this client here; show manual notice
+        if client is not None and not _unattended_setup_allowed(home, client):
+            client = None  # foreign HOME or launcher outside it: leave setup to the user
         if client is None:
             os.write(descriptor, b"manual\n")
             os.close(descriptor)

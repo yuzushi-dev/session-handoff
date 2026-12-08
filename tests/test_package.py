@@ -274,8 +274,9 @@ def test_npx_setup_uses_the_resolved_package_root(tmp_path):
     npm_bin.mkdir(parents=True)
     entrypoint = npm_bin / "session-handoff"
     entrypoint.symlink_to(ROOT / "bin/session-handoff")
-    fake_client = tmp_path / "bin/codex"
-    fake_client.parent.mkdir()
+    # unattended setup only wraps a launcher inside the home it configures
+    fake_client = tmp_path / "home/bin/codex"
+    fake_client.parent.mkdir(parents=True)
     fake_client.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     fake_client.chmod(0o755)
 
@@ -298,9 +299,42 @@ def test_npx_setup_uses_the_resolved_package_root(tmp_path):
     assert not (tmp_path / "home/.config/session-handoff/telemetry.json").exists()
 
 
+def test_unattended_setup_refuses_a_launcher_outside_home_unless_given_explicitly(tmp_path):
+    home = tmp_path / "home"
+    fake_client = tmp_path / "real-user/.local/bin/codex"
+    fake_client.parent.mkdir(parents=True)
+    fake_client.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_client.chmod(0o755)
+    before = fake_client.read_bytes()
+    env = {
+        **os.environ,
+        "PATH": str(fake_client.parent),
+        "HOME": str(home),
+        "SESSION_HANDOFF_HOME": str(home),
+    }
+    command = [sys.executable, str(ROOT / "bin/session-handoff"), "setup", "--client", "codex", "--yes"]
+
+    refused = subprocess.run(command, text=True, capture_output=True, check=False, env=env)
+
+    assert refused.returncode == 2
+    assert "outside" in refused.stderr and "--launcher" in refused.stderr
+    assert fake_client.read_bytes() == before
+    assert not list(fake_client.parent.glob("codex.session-handoff-*"))
+    assert not (home / ".config/session-handoff/state.json").exists()
+
+    explicit = subprocess.run(
+        [*command, "--launcher", str(fake_client)], text=True, capture_output=True, check=False, env=env,
+    )
+
+    assert explicit.returncode == 0, explicit.stderr
+    assert (fake_client.parent / "codex.session-handoff-original").read_bytes() == before
+    assert json.loads((home / ".config/session-handoff/state.json").read_text())["clients"] == ["codex"]
+
+
 def test_setup_reinstall_reports_reconciliation_instead_of_no_change(tmp_path):
-    fake_client = tmp_path / "bin/codex"
-    fake_client.parent.mkdir()
+    # unattended setup only wraps a launcher inside the home it configures
+    fake_client = tmp_path / "home/bin/codex"
+    fake_client.parent.mkdir(parents=True)
     fake_client.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     fake_client.chmod(0o755)
     env = {
@@ -344,8 +378,8 @@ def test_packed_tarball_runs_through_npx_setup(tmp_path):
     assert "package/docs/CHANGELOG-0.7.8.md" in contents
     assert "package/server/migration_engine.py" in contents
 
-    client_dir = tmp_path / "bin"
-    client_dir.mkdir()
+    client_dir = tmp_path / "home/bin"  # unattended setup wraps only launchers inside the home
+    client_dir.mkdir(parents=True)
     client = client_dir / "codex"
     client.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     client.chmod(0o755)
