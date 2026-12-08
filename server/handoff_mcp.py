@@ -467,9 +467,6 @@ def _create(arguments: dict[str, Any]) -> dict[str, Any]:
         raise HandoffError(
             f"handoff already exists: {_relative(root, path)}; choose a new path or explicitly set overwrite=true"
         )
-    existing = path.parent
-    while existing != root and not existing.exists(): existing = existing.parent
-    new_top = next((d for d in (path.parent, *path.parent.parents) if d.parent == existing), None) if existing != path.parent else None
     try:
         _atomic_write(root, path, redacted, overwrite=overwrite)
     except FileExistsError:
@@ -484,7 +481,7 @@ def _create(arguments: dict[str, Any]) -> dict[str, Any]:
         )
     except OSError:
         raise
-    if new_top is not None: handoff_store.ensure_gitignored(root, new_top.relative_to(root).as_posix())
+    if path.relative_to(root).parts[:-1][:1] == ("handoffs",): handoff_store.ensure_gitignored(root, "handoffs")
     result = {
         "path": _relative(root, path),
         "valid": True,

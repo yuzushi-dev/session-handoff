@@ -920,7 +920,15 @@ def list_records(
 
 
 _GITIGNORE_MAX_BYTES = 1 << 20
+_GITIGNORE_SPECIAL = frozenset("*?[]\\!#")
 _gitignore_checked: set[tuple[str, str]] = set()
+
+
+def _gitignore_safe(target: str) -> bool:
+    """Accept only paths that become a literal gitignore line: no control or glob/special characters,
+    no leading/trailing spaces and no empty, `.` or `..` segments."""
+    if not target or any(ord(c) < 32 or ord(c) == 127 or c in _GITIGNORE_SPECIAL for c in target): return False
+    return all(part and part not in (".", "..") and part == part.strip(" ") for part in target.split("/"))
 
 
 def _gitignore_pattern(line: str) -> tuple[bool, str] | None:
@@ -941,7 +949,7 @@ def ensure_gitignored(workspace: Path, relative: str) -> None:
     """
     try:
         root = Path(workspace).resolve(); target = relative.strip("/")
-        if not target or ".." in target.split("/") or (str(root), target) in _gitignore_checked: return
+        if not _gitignore_safe(target) or (str(root), target) in _gitignore_checked: return
         _gitignore_checked.add((str(root), target))
         link = root / ".gitignore"
         real = link.resolve()
@@ -960,7 +968,7 @@ def ensure_gitignored(workspace: Path, relative: str) -> None:
         entry = ("/" + target if "/" not in target else target) + "/"
         with open(real, "ab") as stream:
             stream.write((b"" if not data or data.endswith(b"\n") else b"\n") + b"# session-handoff local state\n" + entry.encode() + b"\n")
-    except (OSError, ValueError):
+    except Exception:  # best effort: OSError, UnicodeDecodeError, RuntimeError from a symlink loop, ...
         return
 
 

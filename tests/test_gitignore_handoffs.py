@@ -137,17 +137,74 @@ def test_outside_workspace_does_nothing(tmp_path):
     assert (ws / ".gitignore").read_text() == "a\n"
 
 
-def test_legacy_new_directory_is_ignored_existing_is_not(tmp_path):
-    ws = tmp_path / "ws"; (ws / "docs").mkdir(parents=True); (ws / ".gitignore").write_text("a\n")
+def test_legacy_only_handoffs_directory_is_ignored(tmp_path):
+    ws = tmp_path / "ws"; ws.mkdir(); (ws / ".gitignore").write_text("a\n")
     handoff_mcp._create({"workspace": str(ws), "path": "docs/h.md", "content": LEGACY})
+    assert (ws / "docs" / "h.md").is_file() and (ws / ".gitignore").read_text() == "a\n"
+    handoff_mcp._create({"workspace": str(ws), "path": "top.md", "content": LEGACY})
     assert (ws / ".gitignore").read_text() == "a\n"
     handoff_mcp._create({"workspace": str(ws), "path": "handoffs/h.md", "content": LEGACY})
     assert (ws / ".gitignore").read_text() == "a\n# session-handoff local state\n/handoffs/\n"
-    handoff_mcp._create({"workspace": str(ws), "path": "top.md", "content": LEGACY})
-    assert (ws / ".gitignore").read_text().count("local state") == 1
+
+
+def test_legacy_preexisting_handoffs_directory_gets_line(tmp_path):
+    ws = tmp_path / "ws"; (ws / "handoffs").mkdir(parents=True); (ws / ".gitignore").write_text("a\n")
+    handoff_mcp._create({"workspace": str(ws), "path": "handoffs/h.md", "content": LEGACY})
+    assert (ws / ".gitignore").read_text() == "a\n# session-handoff local state\n/handoffs/\n"
+
+
+def test_legacy_nested_handoffs_name_is_not_ignored(tmp_path):
+    ws = tmp_path / "ws"; ws.mkdir(); (ws / ".gitignore").write_text("a\n")
+    handoff_mcp._create({"workspace": str(ws), "path": "docs/handoffs/h.md", "content": LEGACY})
+    handoff_mcp._create({"workspace": str(ws), "path": "handoffs.md", "content": LEGACY})
+    assert (ws / ".gitignore").read_text() == "a\n"
+
+
+@pytest.mark.parametrize("directory", ["x\n*", "out\n*\n#", "!.env", "a*b", "#x", "x\ny", "x\r*", "x\t*", " x", "x ", "a?b", "a[1]", "a\\b", "x\n!.env\n#"])
+def test_unsafe_directory_name_never_written(tmp_path, directory):
+    ws, _ = _export(tmp_path, directory=directory, gitignore="a\n")
+    assert (ws / directory / "document.md").is_file()
+    assert (ws / ".gitignore").read_text() == "a\n"
+
+
+@pytest.mark.parametrize("relative", ["a/./b", "a//b", "./a", "a/..", " a/b", "a/ b", "a\x7fb"])
+def test_unsafe_relative_paths_rejected(tmp_path, relative):
+    ws = tmp_path / "ws"; ws.mkdir(); (ws / ".gitignore").write_text("a\n")
+    store.ensure_gitignored(ws, relative)
+    assert (ws / ".gitignore").read_text() == "a\n"
+
+
+def test_symlink_loop_does_not_break_export(tmp_path):
+    ws = tmp_path / "ws"; ws.mkdir(); (ws / ".gitignore").symlink_to(".gitignore")
+    rec = store.create_record(str(ws), "a.md", DOC)
+    result = store.export_record(rec["ref"], str(ws), "handoffs")
+    assert result["idempotent"] is False and (ws / "handoffs" / "document.md").is_file()
+    store._gitignore_checked.clear()
+    assert store.export_record(rec["ref"], str(ws), "handoffs")["idempotent"] is True
+    assert (ws / ".gitignore").is_symlink()
+
+
+def test_symlink_loop_does_not_break_legacy_create(tmp_path):
+    ws = tmp_path / "ws"; ws.mkdir(); (ws / ".gitignore").symlink_to(".gitignore")
+    result = handoff_mcp._create({"workspace": str(ws), "path": "handoffs/h.md", "content": LEGACY})
+    assert result["valid"] is True and (ws / "handoffs" / "h.md").is_file()
 
 
 def test_legacy_without_gitignore_creates_nothing(tmp_path):
     ws = tmp_path / "ws"; ws.mkdir()
     handoff_mcp._create({"workspace": str(ws), "path": "handoffs/h.md", "content": LEGACY})
     assert not (ws / ".gitignore").exists()
+
+
+@pytest.mark.parametrize("directory", ["x\n*", "out\n*\n#"])
+def test_mcp_export_tool_with_unsafe_directory_succeeds(tmp_path, directory):
+    ws = tmp_path / "ws"; ws.mkdir(); (ws / ".gitignore").write_text("a\n")
+    rec = store.create_record(str(ws), "a.md", DOC)
+    result = handoff_mcp._export({"ref": rec["ref"], "workspace": str(ws), "directory": directory})
+    assert result["idempotent"] is False and (ws / ".gitignore").read_text() == "a\n"
+
+
+def test_mcp_export_tool_with_symlink_loop_succeeds(tmp_path):
+    ws = tmp_path / "ws"; ws.mkdir(); (ws / ".gitignore").symlink_to(".gitignore")
+    rec = store.create_record(str(ws), "a.md", DOC)
+    assert handoff_mcp._export({"ref": rec["ref"], "workspace": str(ws), "directory": "handoffs"})["idempotent"] is False
