@@ -21,7 +21,7 @@ from server.codex_plugin import (
 
 # The real state this was written against: the plugin table enabled, a user MCP entry
 # that points into a session-handoff checkout, and unrelated tables around them.
-GUMI_CONFIG = """\
+USER_CHECKOUT_CONFIG = """\
 model = "gpt-5.4"
 
 [plugins."github@openai-curated"]
@@ -32,7 +32,7 @@ enabled = true
 
 [mcp_servers.session-handoff]
 command = "python3"
-args = ["/home/gumi/Documenti/session-handoff/server/handoff_mcp.py"]
+args = ["/home/user/src/session-handoff/server/handoff_mcp.py"]
 
 [mcp_servers.session-handoff.env]
 SESSION_HANDOFF_CLIENT = "codex"
@@ -81,7 +81,7 @@ def test_codex_home_honors_codex_home_and_defaults_to_dot_codex(tmp_path, monkey
 
 
 def test_fallback_parser_agrees_with_tomllib():
-    text = GUMI_CONFIG + (
+    text = USER_CHECKOUT_CONFIG + (
         '[a."b.c"]\nlist = [1,\n  2, # comment\n]\ninline = {x = 1, y = "z"}\n'
         "[[items]]\nname = 'literal'\n[[items]]\nname = \"esc\\n\\u00e9\"\nflag = false\nratio = 1.5\n"
         'multi = """\nline"""\n'
@@ -170,11 +170,11 @@ def test_active_plugin_server_picks_the_highest_cached_version(tmp_path, toml_ba
 def test_user_mcp_entry_returns_command_args_and_env(tmp_path, toml_backend):
     home = tmp_path / "home"
     assert user_mcp_entry(home) is None
-    write_config(home, GUMI_CONFIG)
+    write_config(home, USER_CHECKOUT_CONFIG)
     entry = user_mcp_entry(home)
     assert entry == {
         "command": "python3",
-        "args": ["/home/gumi/Documenti/session-handoff/server/handoff_mcp.py"],
+        "args": ["/home/user/src/session-handoff/server/handoff_mcp.py"],
         "env": {"SESSION_HANDOFF_CLIENT": "codex"},
     }
 
@@ -233,14 +233,14 @@ def test_a_directory_in_place_of_config_is_unreadable_not_a_crash(tmp_path, caps
     assert "inactive" in capsys.readouterr().err
 
 
-def test_user_mcp_state_on_the_real_gumi_state(tmp_path, toml_backend):
+def test_user_mcp_state_on_a_checkout_registered_state(tmp_path, toml_backend):
     home = tmp_path / "home"
-    write_config(home, GUMI_CONFIG)
+    write_config(home, USER_CHECKOUT_CONFIG)
     cache_plugin(home)
-    gumi_checkout = tmp_path / "Documenti/session-handoff"
-    server = checkout(gumi_checkout)
+    user_checkout = tmp_path / "src/session-handoff"
+    server = checkout(user_checkout)
     bundle_server = home / ".local/share/session-handoff/plugin/server/handoff_mcp.py"
-    text = GUMI_CONFIG.replace("/home/gumi/Documenti/session-handoff", str(gumi_checkout))
+    text = USER_CHECKOUT_CONFIG.replace("/home/user/src/session-handoff", str(user_checkout))
     write_config(home, text)
 
     assert plugin_active(home) is True

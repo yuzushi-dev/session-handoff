@@ -197,7 +197,7 @@ def test_plugin_install_removes_an_earlier_owned_mcp_and_skill(tmp_path):
 
 
 def test_the_real_state_a_checkout_mcp_entry_and_a_skill_with_a_bak(tmp_path):
-    """Gumi: plugin enabled, MCP user entry pointing into a checkout, SKILL.md plus a .bak."""
+    """Plugin enabled, MCP user entry pointing into a checkout, SKILL.md plus a .bak."""
     home, launcher = _codex_home(tmp_path)
     _install(home, launcher, Runner())
     checkout = tmp_path / "Documenti/session-handoff"
