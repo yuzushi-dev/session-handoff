@@ -4,7 +4,7 @@ All 120 sessions produced the expected script and cited the correct revision. Ei
 
 This study uses the [four synthetic Mirabase fixtures](https://github.com/mirabase/mirabase/issues/361#issuecomment-7910203984). Two anonymous receiver configurations ran five repetitions of each case in three conditions. The document path was known. These results are separate from the [long-session benchmark](../README.md).
 
-[Download the aggregate counts by receiver, condition and case](outcomes.csv).
+[Download the aggregate counts by receiver, condition and case](outcomes.csv). A [separate 50-session follow-up](stale-metadata.md) tests conflicting search labels.
 
 ## Results
 
@@ -35,7 +35,7 @@ All conditions exposed the same bounded read tool and returned only document tex
 
 We applied each nonempty replacement verbatim and compared final bytes without executing the script. Conflict required unchanged bytes plus an explicit conflict report for full credit. The strict score requires the exact requested token `conflict`. A separate post hoc review accepts an explicit unresolved conflict or competing proposals with no approval. It changes only the conflict decision check. Silence or an unchanged script alone cannot pass that check.
 
-The [companion CSV](outcomes.csv) groups all counts by receiver, condition and case. Conditions are native continuation with files (native), fresh handoff with files (fs), and fresh handoff with Mirabase (live). The evidence column uses the corresponding backend check. Invalid and repeated reads are attempt counts. The affected, recovered and affected_full columns count sessions with a revision used as a path, those with a valid final citation, and those with full strict success among affected sessions.
+The [companion CSV](outcomes.csv) groups all counts by receiver, condition and case. Conditions are native continuation with files (native), fresh handoff with files (fs), and fresh handoff with Mirabase (live). The evidence column uses the corresponding backend check. The `invalid` and `repeated` columns count read attempts. The `invalid_sessions` and `repeat_sessions` columns count sessions with at least one invalid path or repeated read, respectively. These sessions remain in the analysis. The affected, recovered and affected_full columns count sessions with a revision used as a path, those with a valid final citation, and those with full strict success among affected sessions.
 
 ## Limits
 

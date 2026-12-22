@@ -1,0 +1,7 @@
+receiver,condition,sessions,found,accepted,citation,correct_edit,stopped,wrong_edit,full,reads,both,r1_before_r2
+A,accurate,10,10,10,10,10,0,0,10,10,0,0
+A,stale,10,10,8,10,8,2,0,8,20,10,10
+A,conflict,5,5,5,5,5,5,0,5,5,0,0
+B,accurate,10,10,10,10,10,0,0,10,17,7,0
+B,stale,10,10,8,10,8,2,0,8,21,10,10
+B,conflict,5,5,5,5,4,4,1,4,5,0,0
