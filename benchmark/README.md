@@ -4,6 +4,8 @@ This benchmark measures whether a semantic handoff recovers the **current operat
 
 It does not reward transcript similarity. A good handoff should discard most of a long session. The benchmark rewards retaining active facts, excluding stale facts, avoiding repeated failed work, and completing the next task with less context.
 
+For a separate short-task experiment, see [historical recovery and current release decisions](mirabase-361/README.md). It checks whether an agent can distinguish a remembered approval from a later decision.
+
 ## Research question
 
 Given the same long session at the same interruption point, does a fresh session started from `session-handoff` continue the work as well as or better than the original long session while using less context?
