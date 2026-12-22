@@ -6,6 +6,8 @@ It does not reward transcript similarity. A good handoff should discard most of 
 
 For a separate short-task experiment, see [historical recovery and current release decisions](mirabase-361/README.md). It checks whether an agent can distinguish a remembered approval from a later decision.
 
+To try the release cases locally, run the [Mirabase scorer](https://github.com/mirabase/mirabase/tree/main/examples/session-handoff) with Python 3.11 or later. It scores six recorded responses across five synthetic cases without calling a model.
+
 ## Research question
 
 Given the same long session at the same interruption point, does a fresh session started from `session-handoff` continue the work as well as or better than the original long session while using less context?

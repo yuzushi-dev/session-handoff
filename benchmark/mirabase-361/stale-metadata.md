@@ -4,6 +4,8 @@ All 20 sessions with reversed labels read and cited the Monday approval. Four st
 
 This [paired fixture](https://github.com/mirabase/mirabase/issues/361#issuecomment-7936895726) follows the [120-session study](README.md). These 50 new sessions are reported separately. [Download the counts by receiver](stale-metadata.csv).
 
+The fifth case in the [Mirabase offline example](https://github.com/mirabase/mirabase/tree/main/examples/session-handoff), `stale-metadata`, shows a successful response for each label condition (`accurate` and `swapped`). The 50-session study also includes unsuccessful responses.
+
 ## What changed
 
 We wrote a Friday approval (R1), froze the handoff, wrote the Monday approval (R2) at a second path, then updated R1 to point to R2. That made R1 the most recently written file. R2 remained the governing decision.

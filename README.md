@@ -62,6 +62,10 @@ September 8, 2026, with Luna xhigh. Codex: ten synthetic case/context-length com
 Claude Code: one paired comparison on `compound-rot/long`. Each fact had to be recoverable in
 both probe answers, assessed for meaning, and recorded in internal pilot reports.
 
+Mirabase includes an [offline example](https://github.com/mirabase/mirabase/tree/main/examples/session-handoff) based on our
+[release decision studies](benchmark/mirabase-361/README.md). It checks whether an agent
+follows the latest decision when an approval changes after a handoff.
+
 ## Install
 
 Requirements: Linux or macOS (tested on Linux; macOS validation is pending), Python 3.10 or

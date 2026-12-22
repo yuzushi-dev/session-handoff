@@ -6,6 +6,8 @@ This study uses the [four synthetic Mirabase fixtures](https://github.com/miraba
 
 [Download the aggregate counts by receiver, condition and case](outcomes.csv). A [separate 50-session follow-up](stale-metadata.md) tests conflicting search labels.
 
+The first four cases in the [Mirabase offline example](https://github.com/mirabase/mirabase/tree/main/examples/session-handoff) correspond to this study. The scorer replays selected successful responses. It does not rerun the 120 sessions or reproduce the aggregate counts.
+
 ## Results
 
 Each row covers 20 sessions. The last two columns count read attempts. All other numeric columns count successful sessions.
