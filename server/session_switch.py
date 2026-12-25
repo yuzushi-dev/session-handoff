@@ -53,6 +53,9 @@ INCOMPLETE_SWITCH_PHASES = {
     "source_fallback_launching",
     "source_fallback_started",
 }
+# The destination process was already launched: if its supervisor is dead, nobody
+# recorded how the session ended (e.g. the terminal was closed). Nothing is pending.
+LAUNCHED_SWITCH_PHASES = {"target_started", "source_fallback_started"}
 TELEMETRY_PLUGIN_VERSION = PACKAGE_VERSION
 TELEMETRY_SUMMARY_FIELDS = frozenset(
     {"handoff_bytes", "redacted_count", "dropped_events", "normalized_fields", "duration_seconds"}
@@ -453,6 +456,72 @@ def _stale_incomplete_transitions(root: Path, scope: str) -> list[Path]:
         ):
             stale.append(transition_path)
     return stale
+
+
+def _launched_orphan(transition_path: Path) -> tuple[dict[str, Any] | None, bool]:
+    """Return (transition, owner_is_dead) when the destination had already started."""
+    # Order matters: a recovering supervisor writes its own pid to supervisor.json
+    # before it can write a launched phase, so read the phase first.
+    transition = _read_json_object(transition_path)
+    if transition is None or transition.get("phase") not in LAUNCHED_SWITCH_PHASES:
+        return None, False
+    metadata = _read_json_object(transition_path.parent / "supervisor.json")
+    return transition, metadata is not None and not _owner_is_live(metadata)
+
+
+def _orphan_notice(transition_path: Path, transition: dict[str, Any]) -> str:
+    request = transition.get("request")
+    request = request if isinstance(request, dict) else {}
+
+    def text(source: dict[str, Any], key: str) -> str | None:
+        value = source.get(key)
+        return value if isinstance(value, str) and value else None
+
+    details = []
+    fallback = transition.get("phase") == "source_fallback_started"
+    outcome = (
+        "the migration did not hold and the source session had been resumed"
+        if fallback
+        else "its new session had been started"
+    )
+    if transition.get("mode") == "migrate":
+        target = (text(transition, "target_client"), text(transition, "target_session_id"))
+        source = (text(request, "source_client"), text(request, "source_session_id"))
+        if all(target) and not fallback:  # After a fallback the target is a dead end.
+            details.append(f"migrated session: {target[0]} {target[1]}")
+        if all(source):
+            details.append(f"source session: {source[0]} {source[1]}")
+    else:
+        document = text(request, "ref") or text(request, "path")
+        if document:
+            details.append(f"handoff (its prompt may not have been submitted): {document}")
+    if workspace := text(request, "workspace"):
+        details.append(f"workspace: {workspace}")
+    details.append(f"journal: {transition_path}")
+    return (
+        f"session-handoff: a previous switch was not closed cleanly; {outcome}. "
+        + "; ".join(details)
+    )
+
+
+def _print_orphan_notices(orphans: list[tuple[Path, dict[str, Any]]]) -> bool:
+    try:
+        for path, transition in orphans:
+            print(_orphan_notice(path, transition), file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        return False  # Unreadable terminal: keep the journal so it is reported again.
+    return True
+
+
+def _close_orphans(orphans: list[tuple[Path, dict[str, Any]]]) -> None:
+    for path, _ in orphans:
+        transition, dead = _launched_orphan(path)
+        if transition is None or not dead:
+            continue
+        try:
+            _write_transition(path.parent, transition, "abandoned")
+        except OSError:
+            pass  # Still not a blocker; it is reported again next time.
 
 
 def _allocate_supervisor_directory(root: Path, scope: str) -> tuple[Path, dict[str, Any]]:
@@ -1490,7 +1559,15 @@ class SessionSupervisor:
                         "session_id": source_session_id,
                         "workspace": workspace,
                     }
-                    transition = _write_transition(control_dir, transition, "target_launching")
+                    transition = _write_transition(
+                        control_dir,
+                        {
+                            **transition,
+                            "target_client": target_client,
+                            "target_session_id": migration["session_id"],
+                        },
+                        "target_launching",
+                    )
                     try:
                         process = self._launch(
                             current_client,
@@ -1508,8 +1585,13 @@ class SessionSupervisor:
                         )
                         if process is None:
                             return 1
-                    if current_client == target_client:
-                        transition = _write_transition(control_dir, transition, "target_started")
+                    transition = _write_transition(
+                        control_dir,
+                        transition,
+                        "target_started"
+                        if current_client == target_client
+                        else "source_fallback_started",
+                    )
                     continue
 
                 status = process.poll()
@@ -1525,6 +1607,10 @@ class SessionSupervisor:
                         )
                         if process is None:
                             return 1
+                        if transition is not None:
+                            transition = _write_transition(
+                                control_dir, transition, "source_fallback_started"
+                            )
                         continue
                     if pending_summary is not None:
                         terminal = _terminal_summary(
@@ -1537,12 +1623,12 @@ class SessionSupervisor:
                             terminal["result"] = "failure"
                             terminal["failure_stage"] = "source_resume"
                         record_terminal_outcome(terminal)
-                        if transition is not None:
-                            transition = _write_transition(
-                                control_dir,
-                                transition,
-                                "completed" if status == 0 else "failed",
-                            )
+                    if transition is not None:
+                        transition = _write_transition(
+                            control_dir,
+                            transition,
+                            "completed" if status == 0 else "failed",
+                        )
                     _repair_launcher(current_executable, current_client, original_launcher)
                     if current_client == "claude":
                         _reconcile_claude_target(
@@ -1574,7 +1660,22 @@ class SessionSupervisor:
             self.client_executables.get(self.client),
             self.host_args,
         )
-        stale = _stale_incomplete_transitions(root, scope)
+        stale: list[Path] = []
+        orphans: list[tuple[Path, dict[str, Any]]] = []
+        for path in _stale_incomplete_transitions(root, scope):
+            transition, dead = _launched_orphan(path)
+            if transition is None:
+                stale.append(path)
+            elif dead:
+                orphans.append((path, transition))
+
+        def run_reporting_orphans(control_dir: Path) -> int:
+            _print_orphan_notices(orphans)  # A full-screen client hides this one...
+            status = self._run(control_dir)
+            if _print_orphan_notices(orphans):  # ...so only this one closes them.
+                _close_orphans(orphans)
+            return status
+
         if stale:
             if len(stale) != 1:
                 print(
@@ -1623,7 +1724,7 @@ class SessionSupervisor:
                     metadata = _active_metadata(metadata)
                     _atomic_json_write(metadata_path, metadata)
                     try:
-                        return self._run(transition_path.parent)
+                        return run_reporting_orphans(transition_path.parent)
                     finally:
                         _finalize_supervisor_directory(transition_path.parent, metadata)
                 finally:
@@ -1644,6 +1745,6 @@ class SessionSupervisor:
             return 1
         directory, metadata = _allocate_supervisor_directory(root, scope)
         try:
-            return self._run(directory)
+            return run_reporting_orphans(directory)
         finally:
             _finalize_supervisor_directory(directory, metadata)
