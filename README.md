@@ -1,6 +1,6 @@
 <p align="center">
 
-  <img src="https://raw.githubusercontent.com/yuzushi-dev/session-handoff/v0.7.9/assets/session-handoff-mark.png" alt="session-handoff logo" width="96">
+  <img src="https://raw.githubusercontent.com/yuzushi-dev/session-handoff/v0.7.10/assets/session-handoff-mark.png" alt="session-handoff logo" width="96">
 
 </p>
 
@@ -15,7 +15,7 @@ For the native Hermes Agent edition, see [Hermes Handoff](https://github.com/yuz
 
 <p align="center">
   <a href="https://raw.githubusercontent.com/yuzushi-dev/session-handoff/main/session-handoff-promo.mp4">
-    <img src="https://raw.githubusercontent.com/yuzushi-dev/session-handoff/v0.7.9/session-handoff-promo.gif" alt="Session Handoff demo: validated handoff and native migration" width="960">
+    <img src="https://raw.githubusercontent.com/yuzushi-dev/session-handoff/v0.7.10/session-handoff-promo.gif" alt="Session Handoff demo: validated handoff and native migration" width="960">
   </a>
 </p>
 
@@ -61,6 +61,10 @@ critical-fact recovery and task success, while starting from a fresh session. Me
 September 8, 2026, with Luna xhigh. Codex: ten synthetic case/context-length combinations.
 Claude Code: one paired comparison on `compound-rot/long`. Each fact had to be recoverable in
 both probe answers, assessed for meaning, and recorded in internal pilot reports.
+
+Mirabase includes an [offline example](https://github.com/mirabase/mirabase/tree/main/examples/session-handoff) based on our
+[release decision studies](https://github.com/yuzushi-dev/session-handoff/blob/v0.7.10/benchmark/mirabase-361/README.md). It checks whether an agent
+follows the latest decision when an approval changes after a handoff.
 
 ## Install
 
@@ -136,7 +140,7 @@ handoff, on top of the model being told never to copy secrets into one.
 - **Doctor without spending a turn.** `session-handoff doctor --human` reports client and
 central-store readiness without starting a model session.
 - **Telemetry off until you say yes.** No collection happens without an explicit choice; see
-[docs/telemetry.md](https://github.com/yuzushi-dev/session-handoff/blob/v0.7.9/docs/telemetry.md) for the full inventory and controls.
+[docs/telemetry.md](https://github.com/yuzushi-dev/session-handoff/blob/v0.7.10/docs/telemetry.md) for the full inventory and controls.
   Explicit consent v3 includes a random per-home ID for registration, daily/version
   observations, and successful managed uninstalls; the registry retains first/last
   observation and last version while the service operates. Existing v1/v2 consent
@@ -162,7 +166,7 @@ PreCompact hook ──► local recovery checkpoint (redacted, pointer-only rein
 The managed bundle carries `hooks/`, `server/` (MCP server and migration engine), `skills/`,
 `bin/`, and `commands/`, copied once into a persistent per-user location by setup.
 
-Release notes: [docs/CHANGELOG-0.7.9.md](https://github.com/yuzushi-dev/session-handoff/blob/v0.7.9/docs/CHANGELOG-0.7.9.md).
+Release notes: [docs/CHANGELOG-0.7.10.md](https://github.com/yuzushi-dev/session-handoff/blob/v0.7.10/docs/CHANGELOG-0.7.10.md).
 
 ---
 
@@ -229,7 +233,7 @@ The default doctor output is machine-readable JSON. `--human` adds a compact rea
 of client readiness plus central data/state/catalog health; an absent store is reported
 separately from an unsafe or corrupt one. Doctor does not create or repair the store.
 Local readiness and compatibility evidence are separate: an installed client with no matching
-live evidence remains unverified. See the [compatibility matrix](https://github.com/yuzushi-dev/session-handoff/blob/v0.7.9/docs/compatibility.md) for
+live evidence remains unverified. See the [compatibility matrix](https://github.com/yuzushi-dev/session-handoff/blob/v0.7.10/docs/compatibility.md) for
 which client versions have been verified, receipt generation, and remaining checks.
 
 **Plugin channel.** The marketplace does not install this repository's main branch. Two generated
@@ -251,10 +255,19 @@ outside a supervised session cannot be repaired automatically; rerun setup after
 affected client.
 
 Interrupted switches retain their phase under `$XDG_STATE_HOME/session-handoff/supervisors`
-(or `~/.local/state/session-handoff/supervisors`). The launcher reports the journal path
-when a destination may already have started. Inspect the recorded phase and session reference,
-then resume manually with the saved original client executable; the launcher preserves the
-handoff and diagnoses an uncertain launch instead of opening another destination.
+(or `~/.local/state/session-handoff/supervisors`).
+
+If the new session had already started (`target_started`, `source_fallback_started`) and its
+launcher is gone, for example because the terminal was closed, the next launch starts normally.
+It replays nothing, prints the handoff or session reference and the journal path before and
+after the client runs, then marks the journal `abandoned`. The handoff prompt may not have been
+submitted in that lost session.
+
+When the outcome is unknown (`claimed`, `target_launching`, `converting`,
+`source_fallback_launching`, or a migration stopped at `source_stopped`), the launcher refuses
+and reports the journal path. Inspect the recorded phase and session reference, then resume
+manually with the saved original client executable. A handoff stopped at `source_stopped` is
+recovered automatically.
 
 Run the setup command for the client you want to configure, or both commands for both clients.
 The client executable must already be on `PATH`. Without the plugin (the npm path), setup installs
