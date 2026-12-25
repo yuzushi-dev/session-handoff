@@ -255,10 +255,19 @@ outside a supervised session cannot be repaired automatically; rerun setup after
 affected client.
 
 Interrupted switches retain their phase under `$XDG_STATE_HOME/session-handoff/supervisors`
-(or `~/.local/state/session-handoff/supervisors`). The launcher reports the journal path
-when a destination may already have started. Inspect the recorded phase and session reference,
-then resume manually with the saved original client executable; the launcher preserves the
-handoff and diagnoses an uncertain launch instead of opening another destination.
+(or `~/.local/state/session-handoff/supervisors`).
+
+If the new session had already started (`target_started`, `source_fallback_started`) and its
+launcher is gone, for example because the terminal was closed, the next launch starts normally.
+It replays nothing, prints the handoff or session reference and the journal path before and
+after the client runs, then marks the journal `abandoned`. The handoff prompt may not have been
+submitted in that lost session.
+
+When the outcome is unknown (`claimed`, `target_launching`, `converting`,
+`source_fallback_launching`, or a migration stopped at `source_stopped`), the launcher refuses
+and reports the journal path. Inspect the recorded phase and session reference, then resume
+manually with the saved original client executable. A handoff stopped at `source_stopped` is
+recovered automatically.
 
 Run the setup command for the client you want to configure, or both commands for both clients.
 The client executable must already be on `PATH`. Without the plugin (the npm path), setup installs

@@ -1,7 +1,10 @@
+import contextlib
 import io
 import json
 import os
+import re
 import shlex
+import signal
 import sys
 import threading
 import time
@@ -778,6 +781,412 @@ def test_default_supervisor_preserves_and_blocks_on_corrupt_journal(monkeypatch,
     assert supervisor.run() == 1
     assert launches == []
     assert transition.read_text(encoding="utf-8") == "{"
+
+
+class _ExitedProcess:
+    def poll(self):
+        return 0
+
+
+def _leftover_switch(name, phase, *, mode="handoff", request=None, pid=999_999_999):
+    """A supervisor directory as a killed (or live) supervisor leaves it on disk."""
+    directory = session_switch._supervisor_state_root() / name
+    directory.mkdir(parents=True)
+    session_switch._atomic_json_write(directory / "supervisor.json", {
+        "schema_version": 1,
+        "scope": session_switch._supervisor_scope("codex", "codex", []),
+        "pid": pid,
+        "process_start": session_switch._process_start(pid),
+        "active": True,
+    })
+    transition = directory / "transition.json"
+    session_switch._atomic_json_write(transition, {
+        "schema_version": 1,
+        "request_id": "0123456789abcdef0123456789abcdef",
+        "mode": mode,
+        "request": {"ref": "handoff://project/doc"} if request is None else request,
+        "phase": phase,
+    })
+    return transition
+
+
+def _without_control_path(argv):
+    """Drop the per-supervisor control directory, the only part that may differ."""
+    return [re.sub(r"supervisors/[^/\"]+/", "supervisors/X/", arg) for arg in argv]
+
+
+def _relaunch(monkeypatch, tmp_path, launches):
+    return SessionSupervisor(
+        "codex", [],
+        popen=lambda argv, **kwargs: launches.append(argv) or _ExitedProcess(),
+        sleep=lambda _: None, executable="codex", draft=False,
+    ).run()
+
+
+@pytest.fixture
+def isolated_supervisors(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.chdir(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("phase", "mode", "request_data", "expected_hint"),
+    [
+        ("target_started", "handoff", {"ref": "handoff://project/doc"}, "handoff://project/doc"),
+        ("target_started", "handoff", {"path": "handoffs/next.md"}, "handoffs/next.md"),
+        ("target_started", "migrate", {"source_client": "claude", "source_session_id": "src-1"}, "claude src-1"),
+        ("source_fallback_started", "migrate", {"source_client": "claude", "source_session_id": "src-2"}, "claude src-2"),
+    ],
+)
+def test_relaunch_after_dead_supervisor_with_launched_destination(
+    isolated_supervisors, monkeypatch, tmp_path, capsys, phase, mode, request_data, expected_hint
+):
+    plain = []
+    assert _relaunch(monkeypatch, tmp_path, plain) == 0
+    capsys.readouterr()
+    transition = _leftover_switch("orphan", phase, mode=mode, request=request_data)
+    launches = []
+
+    assert _relaunch(monkeypatch, tmp_path, launches) == 0
+
+    assert [_without_control_path(a) for a in launches] == [
+        _without_control_path(a) for a in plain
+    ], "nothing may be replayed"
+    assert json.loads(transition.read_text(encoding="utf-8"))["phase"] == "abandoned"
+    error = capsys.readouterr().err
+    assert expected_hint in error
+    assert str(transition) in error
+
+    assert _relaunch(monkeypatch, tmp_path, launches) == 0
+    assert len(launches) == 2
+    assert "switch" not in capsys.readouterr().err, "not repeated once closed"
+
+
+def test_fallback_orphan_notice_points_at_the_resumed_source_only(
+    isolated_supervisors, monkeypatch, tmp_path, capsys
+):
+    transition = _leftover_switch(
+        "orphan", "source_fallback_started", mode="migrate",
+        request={"source_client": "codex", "source_session_id": "src-1"},
+    )
+    session_switch._atomic_json_write(transition, {
+        **json.loads(transition.read_text()),
+        "target_client": "claude", "target_session_id": "failed-9",
+    })
+
+    assert _relaunch(monkeypatch, tmp_path, []) == 0
+
+    error = capsys.readouterr().err
+    assert "source session had been resumed" in error
+    assert "codex src-1" in error
+    assert "failed-9" not in error
+
+
+def test_owner_taking_over_between_the_two_reads_is_not_reported(
+    isolated_supervisors, monkeypatch, tmp_path, capsys
+):
+    """A recovery writes its pid, then the phase: reading in that order is the guard."""
+    transition = _leftover_switch("recovering", "source_stopped")
+    owner = transition.parent / "supervisor.json"
+    original_read = session_switch._read_json_object
+    monkeypatch.setattr(
+        session_switch, "_stale_incomplete_transitions", lambda root, scope: [transition]
+    )
+    taken_over = []
+
+    def read_then_take_over(path):
+        value = original_read(path)
+        if not taken_over:
+            taken_over.append(True)
+            session_switch._atomic_json_write(owner, {
+                **original_read(owner),
+                "pid": os.getpid(),
+                "process_start": session_switch._process_start(os.getpid()),
+            })
+            session_switch._atomic_json_write(
+                transition, {**original_read(transition), "phase": "target_started"}
+            )
+        return value
+
+    monkeypatch.setattr(session_switch, "_read_json_object", read_then_take_over)
+    launches = []
+
+    assert _relaunch(monkeypatch, tmp_path, launches) == 1
+    assert launches == []
+    assert json.loads(transition.read_text())["phase"] == "target_started"
+    assert "was not closed cleanly" not in capsys.readouterr().err
+
+
+def test_handoff_whose_draft_was_never_typed_is_still_pointed_out(
+    isolated_supervisors, monkeypatch, tmp_path
+):
+    """Production runs with draft=True: the prompt is typed after target_started."""
+    (tmp_path / "handoffs").mkdir()
+    (tmp_path / "handoffs" / "feature.md").write_text("handoff", encoding="utf-8")
+    host = tmp_path / "never_raw.py"
+    host.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+    drafts = []
+    original_init = session_switch._DraftProcess.__init__
+
+    def tracking_init(self, *args, **kwargs):
+        drafts.append(self)
+        original_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(session_switch._DraftProcess, "__init__", tracking_init)
+
+    class Source:
+        def poll(self):
+            return None
+
+        def terminate(self):
+            pass
+
+        def wait(self, timeout=None):
+            return 143
+
+        def kill(self):
+            pass
+
+    def request_handoff(argv, **kwargs):
+        control = Path(kwargs["env"][CONTROL_PATH_ENV])
+        write_switch_request(
+            str(control),
+            control.with_name("token").read_text(encoding="utf-8"),
+            str(tmp_path),
+            "handoffs/feature.md",
+        )
+        return Source()
+
+    def die(_seconds):
+        raise KeyboardInterrupt
+
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            SessionSupervisor(
+                "claude", [str(host)], popen=request_handoff, sleep=die,
+                executable=sys.executable, draft=True,
+            ).run()
+        assert len(drafts) == 1
+        assert drafts[0]._draft_sent is False
+    finally:
+        for draft in drafts:
+            with contextlib.suppress(ProcessLookupError, ChildProcessError):
+                os.kill(draft.pid, signal.SIGKILL)
+                os.waitpid(draft.pid, 0)
+
+    stderr = io.StringIO()
+    monkeypatch.setattr(sys, "stderr", stderr)
+    assert SessionSupervisor(
+        "claude", [str(host)], popen=lambda *a, **k: _ExitedProcess(),
+        sleep=lambda _: None, executable=sys.executable,
+    ).run() == 0
+
+    assert "handoffs/feature.md" in stderr.getvalue()
+    assert "may not have been submitted" in stderr.getvalue()
+
+
+def test_migration_orphan_notice_names_the_migrated_session_first(
+    isolated_supervisors, monkeypatch, tmp_path, capsys
+):
+    transition = _leftover_switch(
+        "orphan", "target_started", mode="migrate",
+        request={"source_client": "claude", "source_session_id": "src-1"},
+    )
+    session_switch._atomic_json_write(transition, {
+        **json.loads(transition.read_text()),
+        "target_client": "codex", "target_session_id": "migrated-9",
+    })
+
+    assert _relaunch(monkeypatch, tmp_path, []) == 0
+
+    error = capsys.readouterr().err
+    assert error.index("codex migrated-9") < error.index("claude src-1")
+
+
+@pytest.mark.parametrize("request_data", [{}, "not-a-mapping", {"ref": 7}])
+def test_relaunch_tolerates_unusable_request_in_launched_orphan(
+    isolated_supervisors, monkeypatch, tmp_path, request_data
+):
+    _leftover_switch("orphan", "target_started", request=request_data)
+    launches = []
+
+    assert _relaunch(monkeypatch, tmp_path, launches) == 0
+    assert len(launches) == 1
+
+
+@pytest.mark.parametrize(
+    ("phase", "mode"),
+    [
+        ("claimed", "handoff"),
+        ("target_launching", "handoff"),
+        ("source_stopped", "migrate"),
+        ("converting", "migrate"),
+        ("source_fallback_launching", "migrate"),
+    ],
+)
+def test_relaunch_still_refuses_switch_with_unknown_outcome(
+    isolated_supervisors, monkeypatch, tmp_path, phase, mode
+):
+    transition = _leftover_switch("ambiguous", phase, mode=mode)
+    before = transition.read_bytes()
+    launches = []
+
+    assert _relaunch(monkeypatch, tmp_path, launches) == 1
+    assert launches == []
+    assert transition.read_bytes() == before
+
+
+def test_relaunch_leaves_a_live_supervisor_switch_alone(
+    isolated_supervisors, monkeypatch, tmp_path, capsys
+):
+    transition = _leftover_switch("live", "target_started", pid=os.getpid())
+    before = transition.read_bytes()
+    launches = []
+
+    assert _relaunch(monkeypatch, tmp_path, launches) == 0
+    assert len(launches) == 1
+    assert transition.read_bytes() == before
+    assert "switch" not in capsys.readouterr().err
+
+
+def test_relaunch_proceeds_when_launched_orphan_cannot_be_marked(
+    isolated_supervisors, monkeypatch, tmp_path, capsys
+):
+    transition = _leftover_switch("orphan", "target_started")
+
+    def read_only(*args, **kwargs):
+        raise OSError("read-only file system")
+
+    monkeypatch.setattr(session_switch, "_write_transition", read_only)
+    launches = []
+
+    assert _relaunch(monkeypatch, tmp_path, launches) == 0
+    assert len(launches) == 1
+    assert json.loads(transition.read_text(encoding="utf-8"))["phase"] == "target_started"
+    assert "handoff://project/doc" in capsys.readouterr().err
+
+
+def test_launched_orphan_does_not_hide_an_ambiguous_one(
+    isolated_supervisors, monkeypatch, tmp_path, capsys
+):
+    launched = _leftover_switch("a-launched", "target_started")
+    ambiguous = _leftover_switch("b-ambiguous", "converting", mode="migrate")
+    launches = []
+
+    before = launched.read_bytes()
+
+    assert _relaunch(monkeypatch, tmp_path, launches) == 1
+    assert launches == []
+    assert launched.read_bytes() == before
+    error = capsys.readouterr().err
+    assert str(ambiguous) in error
+    assert "multiple interrupted switches" not in error
+    assert "was not closed cleanly" not in error
+
+
+def test_notice_brackets_the_client_run_and_closes_only_afterwards(
+    isolated_supervisors, capsys
+):
+    transition = _leftover_switch(
+        "orphan", "target_started",
+        request={"path": "handoffs/next.md", "workspace": "/work/space"},
+    )
+    during = []
+
+    def popen(argv, **kwargs):
+        during.append((capsys.readouterr().err, json.loads(transition.read_text())["phase"]))
+        return _ExitedProcess()
+
+    assert SessionSupervisor(
+        "codex", [], popen=popen, sleep=lambda _: None, executable="codex", draft=False,
+    ).run() == 0
+
+    before_client, phase_while_running = during[0]
+    after_client = capsys.readouterr().err
+    for text in (before_client, after_client):
+        assert "handoffs/next.md" in text
+        assert "may not have been submitted" in text
+        assert "/work/space" in text
+    assert phase_while_running == "target_started"
+    assert json.loads(transition.read_text())["phase"] == "abandoned"
+
+
+def test_interrupted_client_run_keeps_the_orphan_for_the_next_launch(
+    isolated_supervisors, monkeypatch, tmp_path, capsys
+):
+    transition = _leftover_switch("orphan", "target_started")
+
+    class Interrupted:
+        def poll(self):
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        SessionSupervisor(
+            "codex", [], popen=lambda *a, **k: Interrupted(), sleep=lambda _: None,
+            executable="codex", draft=False,
+        ).run()
+    assert json.loads(transition.read_text())["phase"] == "target_started"
+    capsys.readouterr()
+
+    assert _relaunch(monkeypatch, tmp_path, []) == 0
+    assert "handoff://project/doc" in capsys.readouterr().err
+
+
+def test_launched_orphan_beside_a_recoverable_handoff_reports_one_and_recovers_the_other(
+    isolated_supervisors, monkeypatch, tmp_path, capsys
+):
+    (tmp_path / "next.md").write_text("handoff", encoding="utf-8")
+    launched = _leftover_switch("a-launched", "target_started")
+    stopped = _leftover_switch("b-stopped", "source_stopped", request={
+        "request_id": "0123456789abcdef0123456789abcdef",
+        "mode": "handoff", "workspace": str(tmp_path), "path": "next.md",
+    })
+    journal = json.loads(stopped.read_text())
+    session_switch._atomic_json_write(stopped, {
+        **journal, "source_client": "codex", "source_executable": "codex", "fresh_args": [],
+    })
+    launches = []
+
+    assert _relaunch(monkeypatch, tmp_path, launches) == 0
+
+    assert len(launches) == 1
+    assert launches[0][-1] == handoff_prompt(str(tmp_path), "next.md")
+    assert "handoff://project/doc" in capsys.readouterr().err
+    assert json.loads(launched.read_text())["phase"] == "abandoned"
+
+
+def test_orphan_whose_owner_is_live_again_is_left_alone(
+    isolated_supervisors, monkeypatch, tmp_path, capsys
+):
+    """Another launch can recover a journal between the scan and the inspection."""
+    transition = _leftover_switch("recovering", "target_started", pid=os.getpid())
+    before = transition.read_bytes()
+    monkeypatch.setattr(
+        session_switch, "_stale_incomplete_transitions", lambda root, scope: [transition]
+    )
+    launches = []
+
+    assert _relaunch(monkeypatch, tmp_path, launches) == 0
+    assert len(launches) == 1
+    assert transition.read_bytes() == before
+    assert "switch" not in capsys.readouterr().err
+
+
+def test_broken_stderr_neither_stops_the_launch_nor_closes_the_orphan(
+    isolated_supervisors, monkeypatch, tmp_path
+):
+    transition = _leftover_switch("orphan", "target_started")
+
+    class Broken(io.StringIO):
+        def write(self, text):
+            raise BrokenPipeError("terminal gone")
+
+    monkeypatch.setattr(sys, "stderr", Broken())
+    launches = []
+
+    assert _relaunch(monkeypatch, tmp_path, launches) == 0
+    assert len(launches) == 1
+    assert json.loads(transition.read_text())["phase"] == "target_started"
 
 
 def test_read_switch_request_rejects_legacy_payload_without_one_shot_id(tmp_path):
